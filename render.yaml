@@ -1,0 +1,32 @@
+# Blueprint для Render.com (бесплатный план)
+# Создай на Render: New → Blueprint → выбери этот репозиторий.
+#
+# ВАЖНО: на free-плане постоянного диска нет. База и загруженные файлы
+# лежат в /tmp и стираются при каждом деплое/перезапуске, а также после
+# «засыпания» сервиса (15 минут без запросов). Это годится для демо.
+#
+# Чтобы данные сохранялись: перейди на план starter ($7/мес), добавь диск
+# с mountPath /var/data и поменяй DATA_DIR на /var/data (см. README).
+services:
+  - type: web
+    name: messenger
+    runtime: node
+    plan: free
+    region: frankfurt
+    buildCommand: npm install
+    startCommand: npm start
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_VERSION
+        value: "22"
+      - key: JWT_SECRET
+        generateValue: true
+      # Временный каталог: на free-плане данные не сохраняются между деплоями.
+      - key: DATA_DIR
+        value: /tmp/messenger-data
+      # Логин и пароль администратора создаются при первом запуске.
+      # Значения задай вручную в Render → Environment (не храни в git).
+      - key: ADMIN_USERNAME
+        sync: false
+      - key: ADMIN_PASSWORD
+        sync: false

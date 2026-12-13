@@ -1,0 +1,272 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Messenger</title>
+<link rel="stylesheet" href="style.css?v=7">
+</head>
+<body>
+
+<div class="impersonation-bar hidden" id="impersonationBar">
+  <span class="impersonation-text">Вы вошли как <b id="impersonationName"></b> · режим администратора</span>
+  <button id="returnToAdminBtn">Вернуться в свой аккаунт</button>
+</div>
+
+<!-- ============ AUTH SCREEN ============ -->
+<div class="auth-screen" id="authScreen">
+  <div class="auth-card">
+    <div class="auth-logo">💬</div>
+    <h1>Messenger</h1>
+    <p class="auth-sub">Общайтесь с любого устройства</p>
+
+    <div class="auth-tabs">
+      <button class="auth-tab active" id="tabLogin">Вход</button>
+      <button class="auth-tab" id="tabRegister">Регистрация</button>
+    </div>
+
+    <!-- LOGIN FORM -->
+    <form id="loginForm" class="auth-form">
+      <input type="text" id="loginUsername" placeholder="Логин" autocomplete="username" required>
+      <div class="password-field">
+        <input type="password" id="loginPassword" placeholder="Пароль" autocomplete="current-password" required>
+        <button type="button" class="password-toggle" data-toggle-password="loginPassword" aria-label="Показать пароль" aria-pressed="false" tabindex="-1">👁️</button>
+      </div>
+      <button type="submit" class="auth-btn">Войти</button>
+      <div class="auth-link" id="forgotPasswordLink">Забыли пароль?</div>
+      <div class="auth-error" id="loginError"></div>
+    </form>
+
+    <!-- REGISTER FORM -->
+    <form id="registerForm" class="auth-form hidden">
+      <input type="text" id="regDisplayName" placeholder="Ваше имя (например, Анна Смирнова)" required>
+      <input type="text" id="regUsername" placeholder="Придумайте логин" autocomplete="username" required>
+      <input type="email" id="regEmail" placeholder="Email (для восстановления пароля, необязательно)" autocomplete="email">
+      <div class="password-field">
+        <input type="password" id="regPassword" placeholder="Придумайте пароль" autocomplete="new-password" required>
+        <button type="button" class="password-toggle" data-toggle-password="regPassword" aria-label="Показать пароль" aria-pressed="false" tabindex="-1">👁️</button>
+      </div>
+      <button type="submit" class="auth-btn">Создать аккаунт</button>
+      <div class="auth-error" id="registerError"></div>
+    </form>
+
+    <!-- FORGOT PASSWORD FORM -->
+    <form id="forgotForm" class="auth-form hidden">
+      <p class="auth-sub" style="margin-bottom:14px;">Укажите email, привязанный к аккаунту — пришлём ссылку для сброса пароля</p>
+      <input type="email" id="forgotEmail" placeholder="Ваш email" required>
+      <button type="submit" class="auth-btn">Отправить ссылку</button>
+      <div class="auth-link" id="backToLoginLink">← Назад ко входу</div>
+      <div class="auth-error" id="forgotError"></div>
+      <div class="auth-success" id="forgotSuccess"></div>
+    </form>
+  </div>
+</div>
+
+<!-- ============ MAIN APP ============ -->
+<div class="app hidden" id="app">
+  <div class="sidebar" id="sidebar">
+    <div class="sidebar-header">
+      <div class="my-avatar" id="myAvatar">Я</div>
+      <div class="title" id="myName">Мессенджер</div>
+      <button class="icon-btn" id="newGroupBtn" title="Создать группу">👥</button>
+      <button class="icon-btn hidden" id="adminBtn" title="Администрирование">🛡️</button>
+      <button class="icon-btn" id="settingsBtn" title="Настройки профиля">⚙️</button>
+      <button class="icon-btn" id="logoutBtn" title="Выйти">⏻</button>
+    </div>
+    <div class="search-box">
+      <input type="text" id="searchInput" placeholder="Найти пользователя...">
+    </div>
+    <div class="chat-list" id="chatList"></div>
+  </div>
+
+  <div class="chat-window" id="chatWindow">
+    <div class="empty-state" id="emptyState">
+      <div class="icon">💬</div>
+      <div>Выберите чат, найдите пользователя или создайте группу, чтобы начать общение</div>
+    </div>
+  </div>
+</div>
+
+<!-- ============ PROFILE SETTINGS MODAL ============ -->
+<div class="modal-overlay hidden" id="settingsModal">
+  <div class="modal-card">
+    <div class="modal-header">
+      <h2>Настройки профиля</h2>
+      <button class="modal-close" id="closeSettingsBtn">✕</button>
+    </div>
+
+    <div class="modal-body">
+      <div class="avatar-upload-row">
+        <div class="avatar-preview" id="avatarPreview">Я</div>
+        <div>
+          <label class="upload-btn">
+            Сменить аватарку
+            <input type="file" id="avatarFileInput" accept="image/*" hidden>
+          </label>
+          <div class="hint">JPG, PNG, GIF, WEBP — до 5 МБ</div>
+        </div>
+      </div>
+
+      <hr class="modal-divider">
+
+      <h3>Профиль</h3>
+      <form id="profileForm" class="settings-form">
+        <label class="field-label" for="profileDisplayName">Отображаемое имя</label>
+        <input type="text" id="profileDisplayName" placeholder="Ваше имя" maxlength="60" required>
+        <label class="field-label" for="profileUsername">Логин</label>
+        <input type="text" id="profileUsername" placeholder="Логин" maxlength="32" required>
+        <label class="field-label" for="profileEmail">Email</label>
+        <input type="email" id="profileEmail" placeholder="Email (необязательно)" autocomplete="email">
+        <button type="submit" class="auth-btn">Сохранить изменения</button>
+        <div class="auth-error" id="profileError"></div>
+        <div class="auth-success" id="profileSuccess"></div>
+      </form>
+
+      <hr class="modal-divider">
+
+      <h3>Смена пароля</h3>
+      <form id="changePasswordForm" class="settings-form">
+        <div class="password-field">
+          <input type="password" id="currentPasswordInput" placeholder="Текущий пароль" autocomplete="current-password" required>
+          <button type="button" class="password-toggle" data-toggle-password="currentPasswordInput" aria-label="Показать пароль" aria-pressed="false" tabindex="-1">👁️</button>
+        </div>
+        <div class="password-field">
+          <input type="password" id="newPasswordInput" placeholder="Новый пароль" autocomplete="new-password" required>
+          <button type="button" class="password-toggle" data-toggle-password="newPasswordInput" aria-label="Показать пароль" aria-pressed="false" tabindex="-1">👁️</button>
+        </div>
+        <button type="submit" class="auth-btn">Обновить пароль</button>
+        <div class="auth-error" id="changePasswordError"></div>
+        <div class="auth-success" id="changePasswordSuccess"></div>
+      </form>
+
+      <hr class="modal-divider">
+
+      <h3>Устройства и сеансы</h3>
+      <p class="hint">Все устройства, где выполнен вход в аккаунт. Если видишь незнакомое — заверши его.</p>
+      <div class="sessions-list" id="sessionsList">
+        <div class="sessions-empty">Загрузка...</div>
+      </div>
+      <button type="button" class="danger-btn subtle" id="revokeOtherSessionsBtn">Завершить все другие сеансы</button>
+      <div class="auth-error" id="sessionsError"></div>
+      <div class="auth-success" id="sessionsSuccess"></div>
+
+      <hr class="modal-divider">
+
+      <h3 class="danger-title">Удаление аккаунта</h3>
+      <p class="hint" id="deleteAccountHint">Аккаунт, переписка и созданные группы будут удалены безвозвратно.</p>
+      <form id="deleteAccountForm" class="settings-form">
+        <div class="password-field">
+          <input type="password" id="deleteAccountPassword" placeholder="Пароль для подтверждения" autocomplete="current-password" required>
+          <button type="button" class="password-toggle" data-toggle-password="deleteAccountPassword" aria-label="Показать пароль" aria-pressed="false" tabindex="-1">👁️</button>
+        </div>
+        <button type="submit" class="danger-btn" id="deleteAccountBtn">Удалить аккаунт навсегда</button>
+        <div class="auth-error" id="deleteAccountError"></div>
+      </form>
+    </div>
+  </div>
+</div>
+
+<!-- ============ CREATE GROUP MODAL ============ -->
+<div class="modal-overlay hidden" id="createGroupModal">
+  <div class="modal-card">
+    <div class="modal-header">
+      <h2>Новая группа</h2>
+      <button class="modal-close" id="closeCreateGroupBtn">✕</button>
+    </div>
+    <div class="modal-body">
+      <form id="createGroupForm" class="settings-form">
+        <input type="text" id="groupNameInput" placeholder="Название группы" maxlength="80" required>
+        <input type="text" id="groupMemberSearch" placeholder="Поиск участников по имени или логину...">
+        <div class="member-picker" id="groupMemberList"></div>
+        <div class="hint" id="groupSelectedHint">Выберите хотя бы одного участника</div>
+        <button type="submit" class="auth-btn">Создать группу</button>
+        <div class="auth-error" id="createGroupError"></div>
+      </form>
+    </div>
+  </div>
+</div>
+
+<!-- ============ ADD MEMBERS MODAL ============ -->
+<div class="modal-overlay hidden" id="addMembersModal">
+  <div class="modal-card">
+    <div class="modal-header">
+      <h2>Добавить участников</h2>
+      <button class="modal-close" id="closeAddMembersBtn">✕</button>
+    </div>
+    <div class="modal-body">
+      <input type="text" id="addMemberSearch" class="settings-search" placeholder="Поиск по имени или логину...">
+      <div class="member-picker" id="addMemberList"></div>
+      <button class="auth-btn" id="confirmAddMembersBtn">Добавить</button>
+      <div class="auth-error" id="addMembersError"></div>
+    </div>
+  </div>
+</div>
+
+<!-- ============ GROUP INFO MODAL ============ -->
+<div class="modal-overlay hidden" id="groupInfoModal">
+  <div class="modal-card">
+    <div class="modal-header">
+      <h2>О группе</h2>
+      <button class="modal-close" id="closeGroupInfoBtn">✕</button>
+    </div>
+    <div class="modal-body" id="groupInfoBody"></div>
+  </div>
+</div>
+
+<!-- ============ ADMIN MODAL ============ -->
+<div class="modal-overlay hidden" id="adminModal">
+  <div class="modal-card wide">
+    <div class="modal-header">
+      <h2>Администрирование</h2>
+      <button class="modal-close" id="closeAdminBtn">✕</button>
+    </div>
+    <div class="modal-body">
+      <input type="text" id="adminSearch" class="settings-search" placeholder="Поиск по имени или логину...">
+      <div class="member-picker admin-user-list" id="adminUserList"></div>
+      <div class="hint">Нажми на пользователя, чтобы посмотреть его аккаунт. Кнопка «Войти» открывает аккаунт от его имени.</div>
+    </div>
+  </div>
+</div>
+
+<!-- ============ ADMIN: ПРОСМОТР АККАУНТА ============ -->
+<div class="modal-overlay hidden" id="adminUserModal">
+  <div class="modal-card wide">
+    <div class="modal-header">
+      <h2>Аккаунт пользователя</h2>
+      <button class="modal-close" id="closeAdminUserBtn">✕</button>
+    </div>
+    <div class="modal-body" id="adminUserBody"></div>
+  </div>
+</div>
+
+<!-- ============ CALL MODAL (incoming / outgoing / active) ============ -->
+<div class="call-overlay hidden" id="callOverlay">
+  <div class="call-card">
+    <div class="call-avatar" id="callAvatar">?</div>
+    <div class="call-name" id="callName">—</div>
+    <div class="call-status" id="callStatus">Вызов...</div>
+
+    <div class="call-video-wrap hidden" id="callVideoWrap">
+      <video id="remoteVideo" autoplay playsinline></video>
+      <video id="localVideo" autoplay playsinline muted></video>
+    </div>
+
+    <div class="call-actions" id="callActionsIncoming">
+      <button class="call-btn reject" id="rejectCallBtn">✕</button>
+      <button class="call-btn accept" id="acceptCallBtn">✓</button>
+    </div>
+    <div class="call-actions hidden" id="callActionsActive">
+      <button class="call-btn mute" id="muteCallBtn" title="Микрофон">🎤</button>
+      <button class="call-btn reject" id="endCallBtn" title="Завершить">✕</button>
+    </div>
+  </div>
+</div>
+
+<audio id="ringtoneAudio" loop>
+  <source src="data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YQAAAAA=" type="audio/wav">
+</audio>
+
+<script src="/socket.io/socket.io.js"></script>
+<script src="app.js?v=7"></script>
+</body>
+</html>

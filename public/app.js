@@ -1,0 +1,2098 @@
+/* ===================== STATE ===================== */
+let currentUser = null;
+let socket = null;
+let activeChatKey = null;   // "u:<id>" — личный чат, "g:<id>" — группа
+let activeChat = null;      // объект активной беседы (пользователь или группа)
+let conversations = [];     // объединённый список: личные + группы
+let messagesCache = {};     // chatKey -> массив сообщений
+let typingTimeout = null;
+let pendingAttachment = null; // { file, previewUrl, type }
+let replyingTo = null; // сообщение, на которое отвечаем (из messagesCache)
+const onlineUsers = new Set(); // id пользователей, которые сейчас в сети
+
+function chatKey(type, id){
+  return (type === "group" ? "g:" : "u:") + id;
+}
+function isGroupChat(){
+  return !!activeChat && activeChat.type === "group";
+}
+
+/* WebRTC call state */
+let peerConnection = null;
+let localStream = null;
+let currentCallId = null;
+let currentCallPeerId = null;
+let isCaller = false;
+let isMuted = false;
+
+const ICE_SERVERS = {
+  iceServers: [
+    { urls: "stun:stun.l.google.com:19302" },
+    { urls: "stun:stun1.l.google.com:19302" },
+  ],
+};
+
+const API = "";
+
+/* ===================== HELPERS ===================== */
+function initials(name){
+  return name.split(" ").map(w=>w[0]).slice(0,2).join("").toUpperCase();
+}
+function escapeHtml(str){
+  const div = document.createElement("div");
+  div.textContent = str;
+  return div.innerHTML;
+}
+function fmtTime(ts){
+  const d = new Date(ts);
+  return d.getHours().toString().padStart(2,"0")+":"+d.getMinutes().toString().padStart(2,"0");
+}
+function getToken(){
+  return localStorage.getItem("token");
+}
+
+async function apiFetch(url, opts={}){
+  opts.headers = Object.assign({"Content-Type":"application/json"}, opts.headers || {});
+  const token = getToken();
+  if(token) opts.headers["Authorization"] = "Bearer " + token;
+  opts.credentials = "include";
+  const res = await fetch(API+url, opts);
+  const data = await res.json().catch(()=>({}));
+  if(!res.ok){
+    const message = data.error || "Ошибка запроса";
+    // Сеанс завершён (например, с другого устройства) — возвращаем на экран входа.
+    // Обычную ошибку «неверный пароль» сюда не относим, чтобы не выкидывать из аккаунта.
+    const sessionEnded = /сеанс\s+заверш|не\s+авторизован|неверный\s+токен|аккаунт\s+не\s+найден/i.test(message);
+    if(res.status === 401 && getToken() && sessionEnded && !url.startsWith("/api/login") && !url.startsWith("/api/register")){
+      resetToAuthScreen(message);
+    }
+    throw new Error(message);
+  }
+  return data;
+}
+
+async function apiUpload(url, formData){
+  const token = getToken();
+  const headers = {};
+  if(token) headers["Authorization"] = "Bearer " + token;
+  const res = await fetch(API+url, { method: "POST", body: formData, headers, credentials: "include" });
+  const data = await res.json().catch(()=>({}));
+  if(!res.ok) throw new Error(data.error || "Ошибка загрузки");
+  return data;
+}
+
+function avatarHtml(user, size){
+  // user: {displayName, color, avatarUrl}
+  if(user.avatarUrl){
+    return `<img src="${user.avatarUrl}" alt="">`;
+  }
+  return initials(user.displayName || "");
+}
+
+function setAvatarBg(el, user){
+  if(user.avatarUrl){
+    el.style.background = "";
+    el.innerHTML = `<img src="${user.avatarUrl}" alt="">`;
+  } else {
+    el.style.background = user.color || "#888";
+    el.textContent = initials(user.displayName || "");
+  }
+}
+
+/* ===================== AUTH UI ===================== */
+const authScreen = document.getElementById("authScreen");
+const appEl = document.getElementById("app");
+const tabLogin = document.getElementById("tabLogin");
+const tabRegister = document.getElementById("tabRegister");
+const loginForm = document.getElementById("loginForm");
+const registerForm = document.getElementById("registerForm");
+const forgotForm = document.getElementById("forgotForm");
+
+tabLogin.onclick = () => {
+  tabLogin.classList.add("active"); tabRegister.classList.remove("active");
+  loginForm.classList.remove("hidden"); registerForm.classList.add("hidden"); forgotForm.classList.add("hidden");
+};
+tabRegister.onclick = () => {
+  tabRegister.classList.add("active"); tabLogin.classList.remove("active");
+  registerForm.classList.remove("hidden"); loginForm.classList.add("hidden"); forgotForm.classList.add("hidden");
+};
+
+document.getElementById("forgotPasswordLink").onclick = () => {
+  loginForm.classList.add("hidden"); registerForm.classList.add("hidden"); forgotForm.classList.remove("hidden");
+};
+document.getElementById("backToLoginLink").onclick = () => {
+  forgotForm.classList.add("hidden"); loginForm.classList.remove("hidden");
+  tabLogin.classList.add("active"); tabRegister.classList.remove("active");
+};
+
+loginForm.addEventListener("submit", async e=>{
+  e.preventDefault();
+  const username = document.getElementById("loginUsername").value.trim();
+  const password = document.getElementById("loginPassword").value;
+  const errEl = document.getElementById("loginError");
+  errEl.textContent = "";
+  try{
+    const data = await apiFetch("/api/login", { method:"POST", body: JSON.stringify({username, password}) });
+    localStorage.setItem("token", data.token);
+    startApp(data.user);
+  }catch(err){
+    errEl.textContent = err.message;
+  }
+});
+
+registerForm.addEventListener("submit", async e=>{
+  e.preventDefault();
+  const displayName = document.getElementById("regDisplayName").value.trim();
+  const username = document.getElementById("regUsername").value.trim();
+  const email = document.getElementById("regEmail").value.trim();
+  const password = document.getElementById("regPassword").value;
+  const errEl = document.getElementById("registerError");
+  errEl.textContent = "";
+  try{
+    const data = await apiFetch("/api/register", { method:"POST", body: JSON.stringify({username, password, displayName, email: email || undefined}) });
+    localStorage.setItem("token", data.token);
+    startApp(data.user);
+  }catch(err){
+    errEl.textContent = err.message;
+  }
+});
+
+forgotForm.addEventListener("submit", async e=>{
+  e.preventDefault();
+  const email = document.getElementById("forgotEmail").value.trim();
+  const errEl = document.getElementById("forgotError");
+  const successEl = document.getElementById("forgotSuccess");
+  errEl.textContent = "";
+  successEl.textContent = "";
+  try{
+    const data = await apiFetch("/api/forgot-password", { method:"POST", body: JSON.stringify({email}) });
+    successEl.textContent = data.message || "Если такой email зарегистрирован, на него отправлена ссылка";
+  }catch(err){
+    errEl.textContent = err.message;
+  }
+});
+
+/* Показ/скрытие пароля во всех полях с кнопкой-«глазом» */
+document.querySelectorAll(".password-toggle").forEach(btn => {
+  btn.addEventListener("click", () => {
+    const input = document.getElementById(btn.dataset.togglePassword);
+    if(!input) return;
+    const show = input.type === "password";
+    input.type = show ? "text" : "password";
+    btn.textContent = show ? "🙈" : "👁️";
+    btn.classList.toggle("revealed", show);
+    btn.setAttribute("aria-label", show ? "Скрыть пароль" : "Показать пароль");
+    btn.setAttribute("aria-pressed", show ? "true" : "false");
+  });
+
+  // После сброса формы пароль снова скрыт
+  const form = btn.closest("form");
+  if(form){
+    form.addEventListener("reset", () => {
+      const input = document.getElementById(btn.dataset.togglePassword);
+      if(!input) return;
+      input.type = "password";
+      btn.textContent = "👁️";
+      btn.classList.remove("revealed");
+      btn.setAttribute("aria-label", "Показать пароль");
+      btn.setAttribute("aria-pressed", "false");
+    });
+  }
+});
+
+document.getElementById("logoutBtn").onclick = async () => {
+  try{ await apiFetch("/api/logout", {method:"POST"}); }catch(e){}
+  resetToAuthScreen();
+};
+
+/* Возврат на экран входа (выход, завершённый сеанс и т.п.) */
+function resetToAuthScreen(message){
+  localStorage.removeItem("token");
+  localStorage.removeItem("adminToken");
+  localStorage.removeItem("adminName");
+  document.body.classList.remove("impersonating");
+  if(socket){ try{ socket.disconnect(); }catch(e){} }
+  currentUser = null;
+  activeChatKey = null;
+  activeChat = null;
+  messagesCache = {};
+  conversations = [];
+  onlineUsers.clear();
+
+  ["settingsModal","adminModal","impersonationBar"].forEach(id => {
+    const el = document.getElementById(id);
+    if(el) el.classList.add("hidden");
+  });
+
+  appEl.classList.add("hidden");
+  authScreen.classList.remove("hidden");
+  if(message){
+    const errEl = document.getElementById("loginError");
+    if(errEl) errEl.textContent = message;
+  }
+}
+
+/* ===================== APP START ===================== */
+async function tryAutoLogin(){
+  const token = getToken();
+  if(!token) return;
+  try{
+    const user = await apiFetch("/api/me");
+    startApp(user);
+  }catch(e){
+    localStorage.removeItem("token");
+  }
+}
+
+function startApp(user){
+  currentUser = user;
+  authScreen.classList.add("hidden");
+  appEl.classList.remove("hidden");
+
+  // При обычном входе (не через режим администратора) чистим старые маркеры
+  if(!user.impersonatedBy){
+    localStorage.removeItem("adminToken");
+    localStorage.removeItem("adminName");
+  }
+
+  setAvatarBg(document.getElementById("myAvatar"), user);
+  document.getElementById("myName").textContent = user.displayName;
+
+  const adminBtn = document.getElementById("adminBtn");
+  if(adminBtn) adminBtn.classList.toggle("hidden", !user.isAdmin);
+
+  updateImpersonationBar(user);
+
+  connectSocket();
+  loadConversations();
+}
+
+/* Плашка «вы вошли в чужой аккаунт» — показываем, если сохранена админская сессия */
+function updateImpersonationBar(user){
+  const bar = document.getElementById("impersonationBar");
+  if(!bar) return;
+  const impersonating = !!localStorage.getItem("adminToken");
+  document.body.classList.toggle("impersonating", impersonating);
+  bar.classList.toggle("hidden", !impersonating);
+  if(impersonating){
+    const nameEl = document.getElementById("impersonationName");
+    if(nameEl) nameEl.textContent = user.displayName || user.username || "";
+  }
+}
+
+/* ===================== SOCKET.IO ===================== */
+function connectSocket(){
+  socket = io({ auth: { token: getToken() } });
+
+  socket.on("session_revoked", () => {
+    resetToAuthScreen("Сеанс завершён на другом устройстве. Войдите снова.");
+  });
+
+  socket.on("new_message", msg => {
+    const key = msg.groupId
+      ? chatKey("group", msg.groupId)
+      : chatKey("user", msg.from === currentUser.id ? msg.to : msg.from);
+    if(!messagesCache[key]) messagesCache[key] = [];
+    if(!messagesCache[key].some(m => m.id === msg.id)){
+      messagesCache[key].push(msg);
+    }
+
+    if(activeChatKey === key){
+      renderMessages(key);
+      // Чат открыт — сразу отмечаем групповое сообщение прочитанным
+      if(msg.groupId) socket.emit("mark_group_read", { groupId: msg.groupId });
+    }
+    loadConversations();
+  });
+
+  socket.on("message_edited", ({id, text}) => {
+    for(const key in messagesCache){
+      const m = messagesCache[key].find(m => m.id === id);
+      if(m){ m.text = text; m.edited = true; break; }
+    }
+    if(activeChatKey) renderMessages(activeChatKey);
+    loadConversations();
+  });
+
+  socket.on("message_deleted", ({id, mode}) => {
+    for(const key in messagesCache){
+      const idx = messagesCache[key].findIndex(m => m.id === id);
+      if(idx !== -1){
+        if(mode === "everyone"){
+          messagesCache[key][idx].deleted = true;
+          messagesCache[key][idx].text = "Сообщение удалено";
+          if(messagesCache[key][idx].replyTo && messagesCache[key][idx].replyTo.id === id){
+            messagesCache[key][idx].replyTo.deleted = true;
+            messagesCache[key][idx].replyTo.text = "Сообщение удалено";
+            messagesCache[key][idx].replyTo.mediaUrl = null;
+          }
+        } else {
+          messagesCache[key].splice(idx, 1);
+        }
+        break;
+      }
+    }
+    // Обновляем превью ответов, ссылающихся на удалённое сообщение
+    for(const key in messagesCache){
+      messagesCache[key].forEach(m => {
+        if(m.replyTo && m.replyTo.id === id && mode === "everyone"){
+          m.replyTo.deleted = true;
+          m.replyTo.text = "Сообщение удалено";
+          m.replyTo.mediaUrl = null;
+        }
+      });
+    }
+    if(activeChatKey) renderMessages(activeChatKey);
+    loadConversations();
+  });
+
+  socket.on("error_message", ({ error }) => {
+    if(error) alert(error);
+  });
+
+  socket.on("presence", ({userId, online}) => {
+    if(online) onlineUsers.add(userId); else onlineUsers.delete(userId);
+    const conv = conversations.find(c=>c.type === "user" && c.id===userId);
+    if(conv){ conv.online = online; if(!searchMode) renderChatList(); }
+    if(activeChatKey === chatKey("user", userId)){
+      updateHeaderStatus(online);
+    }
+  });
+
+  socket.on("typing", ({from, fromName, groupId}) => {
+    const key = groupId ? chatKey("group", groupId) : chatKey("user", from);
+    if(activeChatKey !== key || from === currentUser.id) return;
+    const el = document.getElementById("typingIndicator");
+    if(!el) return;
+    const conv = conversations.find(c=>c.key === key);
+    const who = fromName || (conv ? conv.displayName : "") || (groupId ? "Участник" : "Собеседник");
+    el.textContent = who + " печатает...";
+    el.style.opacity = 1;
+    clearTimeout(typingTimeout);
+    typingTimeout = setTimeout(()=>{ el.style.opacity = 0; }, 2000);
+  });
+
+  socket.on("groups_changed", () => {
+    loadConversations();
+    if(isGroupChat()) refreshActiveGroup();
+  });
+
+  socket.on("group_removed", ({groupId}) => {
+    if(activeChatKey === chatKey("group", groupId)) closeChatView();
+    loadConversations();
+  });
+
+  socket.on("group_deleted", ({groupId}) => {
+    if(activeChatKey === chatKey("group", groupId)) closeChatView();
+    loadConversations();
+  });
+
+  /* -------- WebRTC signaling -------- */
+  socket.on("call_incoming", handleIncomingCall);
+  socket.on("call_answered", handleCallAnswered);
+  socket.on("call_ice_candidate", handleRemoteIceCandidate);
+  socket.on("call_rejected", handleCallRejected);
+  socket.on("call_ended", handleCallEnded);
+  socket.on("call_failed", ({ reason }) => {
+    alert("Не удалось позвонить: " + reason);
+    closeCallUI();
+  });
+}
+
+/* ===================== CONVERSATIONS / CHAT LIST ===================== */
+const chatListEl = document.getElementById("chatList");
+const searchInput = document.getElementById("searchInput");
+let searchMode = false;
+
+async function loadConversations(){
+  try{
+    const [users, groups] = await Promise.all([
+      apiFetch("/api/conversations"),
+      apiFetch("/api/groups").catch(()=>[])
+    ]);
+
+    const userConvs = users.map(u => Object.assign({}, u, {
+      type: "user",
+      key: chatKey("user", u.id),
+      online: onlineUsers.has(u.id),
+    }));
+    const groupConvs = groups.map(g => Object.assign({}, g, {
+      type: "group",
+      key: chatKey("group", g.id),
+    }));
+
+    conversations = userConvs.concat(groupConvs).sort((a,b)=>(b.lastTime||0)-(a.lastTime||0));
+
+    // Синхронизируем активную беседу с обновлёнными данными (имя, аватар, участники)
+    if(activeChatKey){
+      const updated = conversations.find(c=>c.key === activeChatKey);
+      if(updated){
+        const extra = {};
+        if(activeChat && activeChat.members) extra.members = activeChat.members;
+        if(activeChat && typeof activeChat.isOwner === "boolean") extra.isOwner = activeChat.isOwner;
+        activeChat = Object.assign({}, updated, extra);
+      }
+    }
+
+    if(!searchMode) renderChatList();
+  }catch(e){ console.error(e); }
+}
+
+function closeChatView(){
+  activeChatKey = null;
+  activeChat = null;
+  replyingTo = null;
+  pendingAttachment = null;
+  const infoModal = document.getElementById("groupInfoModal");
+  if(infoModal) infoModal.classList.add("hidden");
+  const addModal = document.getElementById("addMembersModal");
+  if(addModal) addModal.classList.add("hidden");
+  chatWindowEl.innerHTML = `
+    <div class="empty-state">
+      <div class="icon">💬</div>
+      <div>Выберите чат или создайте группу, чтобы начать общение</div>
+    </div>`;
+}
+
+async function refreshActiveGroup(){
+  if(!isGroupChat()) return;
+  try{
+    const info = await apiFetch("/api/groups/"+activeChat.id);
+    activeChat = Object.assign({}, activeChat, info, {
+      type: "group",
+      key: chatKey("group", activeChat.id),
+    });
+    updateGroupHeader();
+    const modal = document.getElementById("groupInfoModal");
+    if(modal && !modal.classList.contains("hidden")) renderGroupInfo();
+  }catch(e){ console.error(e); }
+}
+
+function renderChatList(){
+  searchMode = false;
+  chatListEl.innerHTML = "";
+  if(conversations.length === 0){
+    chatListEl.innerHTML = `<div class="search-result-hint">У вас пока нет чатов. Найдите пользователя через поиск выше или создайте группу 👆</div>`;
+    return;
+  }
+  conversations.forEach(c=>{
+    const item = document.createElement("div");
+    item.className = "chat-item" + (activeChatKey===c.key ? " active":"");
+    item.onclick = () => openChat(c);
+
+    const avatarDiv = document.createElement("div");
+    avatarDiv.className = "avatar";
+    setAvatarBg(avatarDiv, c);
+    if(c.type === "user" && c.online){
+      const dot = document.createElement("span");
+      dot.className = "status-dot";
+      avatarDiv.appendChild(dot);
+    }
+
+    const infoDiv = document.createElement("div");
+    infoDiv.className = "chat-info";
+    infoDiv.innerHTML = `
+      <div class="row1">
+        <span class="name">${c.type === "group" ? '<span class="group-icon">👥</span>' : ""}${escapeHtml(c.displayName)}</span>
+        <span class="time">${c.lastTime ? fmtTime(c.lastTime) : ""}</span>
+      </div>
+      <div class="row2">
+        <span class="last-msg">${c.lastText ? escapeHtml(c.lastText) : ""}</span>
+        ${c.unread && c.key !== activeChatKey ? `<span class="unread-badge">${c.unread}</span>` : ""}
+      </div>
+    `;
+
+    item.appendChild(avatarDiv);
+    item.appendChild(infoDiv);
+    chatListEl.appendChild(item);
+  });
+}
+
+let searchDebounce;
+searchInput.addEventListener("input", e=>{
+  clearTimeout(searchDebounce);
+  const q = e.target.value.trim();
+  if(!q){ renderChatList(); return; }
+  searchDebounce = setTimeout(()=> doSearch(q), 300);
+});
+
+async function doSearch(q){
+  try{
+    const results = await apiFetch("/api/users?q="+encodeURIComponent(q));
+    searchMode = true;
+    chatListEl.innerHTML = `<div class="search-result-hint">Результаты поиска</div>`;
+    if(results.length===0){
+      chatListEl.innerHTML += `<div class="search-result-hint">Никого не найдено</div>`;
+      return;
+    }
+    results.forEach(u=>{
+      const item = document.createElement("div");
+      item.className = "chat-item";
+      const conv = Object.assign({}, u, { type: "user", key: chatKey("user", u.id) });
+      item.onclick = () => openChat(conv);
+
+      const avatarDiv = document.createElement("div");
+      avatarDiv.className = "avatar";
+      setAvatarBg(avatarDiv, u);
+
+      const infoDiv = document.createElement("div");
+      infoDiv.className = "chat-info";
+      infoDiv.innerHTML = `
+        <div class="row1"><span class="name">${escapeHtml(u.displayName)}</span></div>
+        <div class="row2"><span class="last-msg">@${escapeHtml(u.username)}</span></div>
+      `;
+
+      item.appendChild(avatarDiv);
+      item.appendChild(infoDiv);
+      chatListEl.appendChild(item);
+    });
+  }catch(e){ console.error(e); }
+}
+
+/* ===================== CHAT WINDOW ===================== */
+const chatWindowEl = document.getElementById("chatWindow");
+
+async function openChat(conv){
+  const type = conv.type || "user";
+  activeChatKey = chatKey(type, conv.id);
+  activeChat = Object.assign({}, conv, { type, key: activeChatKey });
+  searchInput.value = "";
+  pendingAttachment = null;
+  replyingTo = null;
+
+  const isGroup = type === "group";
+
+  chatWindowEl.innerHTML = `
+    <div class="chat-header">
+      <button class="back-btn" id="backBtn">←</button>
+      <div class="avatar" style="width:40px;height:40px;font-size:15px;" id="headerAvatar"></div>
+      <div>
+        <div class="name">${escapeHtml(conv.displayName || "")}</div>
+        <div class="status" id="headerStatus">${isGroup ? "Группа" : "..."}</div>
+      </div>
+      <div class="header-actions">
+        ${isGroup
+          ? `<button class="icon-btn" id="groupInfoBtn" title="Информация о группе">ℹ️</button>`
+          : `<button class="icon-btn" id="audioCallBtn" title="Аудиозвонок">📞</button>
+             <button class="icon-btn" id="videoCallBtn" title="Видеозвонок">🎥</button>`}
+      </div>
+    </div>
+    <div class="messages" id="messages"></div>
+    <div class="typing-indicator" id="typingIndicator" style="opacity:0;"></div>
+    <div class="attach-preview hidden" id="attachPreview"></div>
+    <div class="reply-bar hidden" id="replyBar">
+      <div class="reply-bar-accent"></div>
+      <div class="reply-bar-info">
+        <span class="reply-bar-name" id="replyBarName"></span>
+        <span class="reply-bar-text" id="replyBarText"></span>
+      </div>
+      <button class="cancel-reply" id="cancelReplyBtn" title="Отменить ответ">✕</button>
+    </div>
+    <div class="input-area">
+      <label class="attach-btn" title="Прикрепить файл (любой формат)">
+        📎
+        <input type="file" id="attachFileInput" hidden>
+      </label>
+      <input type="text" id="msgInput" placeholder="Написать сообщение...">
+      <button class="send-btn" id="sendBtn">➤</button>
+    </div>
+  `;
+
+  setAvatarBg(document.getElementById("headerAvatar"), conv);
+
+  const input = document.getElementById("msgInput");
+  document.getElementById("sendBtn").onclick = sendMessage;
+  input.addEventListener("keydown", e=>{ if(e.key==="Enter") sendMessage(); });
+  input.addEventListener("input", ()=>{
+    if(!socket) return;
+    if(isGroupChat()) socket.emit("typing", { groupId: activeChat.id });
+    else socket.emit("typing", { to: activeChat.id });
+  });
+  input.focus();
+
+  document.getElementById("attachFileInput").addEventListener("change", handleAttachFile);
+  document.getElementById("cancelReplyBtn").onclick = cancelReply;
+
+  if(isGroup){
+    document.getElementById("groupInfoBtn").onclick = openGroupInfo;
+  } else {
+    document.getElementById("audioCallBtn").onclick = () => startCall("audio");
+    document.getElementById("videoCallBtn").onclick = () => startCall("video");
+  }
+
+  const backBtn = document.getElementById("backBtn");
+  if(backBtn) backBtn.onclick = ()=> document.getElementById("sidebar").classList.remove("hidden-mobile");
+  document.getElementById("sidebar").classList.add("hidden-mobile");
+
+  if(isGroup){
+    try{
+      const info = await apiFetch("/api/groups/"+conv.id);
+      if(activeChatKey !== chatKey("group", conv.id)) return;
+      activeChat = Object.assign({}, activeChat, info, { type: "group", key: activeChatKey });
+      setAvatarBg(document.getElementById("headerAvatar"), activeChat);
+      updateGroupHeader();
+    }catch(e){ console.error(e); }
+
+    try{
+      const msgs = await apiFetch(`/api/groups/${conv.id}/messages`);
+      if(activeChatKey !== chatKey("group", conv.id)) return;
+      messagesCache[activeChatKey] = msgs;
+      renderMessages(activeChatKey);
+    }catch(e){ console.error(e); }
+  } else {
+    try{
+      const st = await apiFetch("/api/online/"+conv.id);
+      if(activeChatKey !== chatKey("user", conv.id)) return;
+      updateHeaderStatus(st.online);
+    }catch(e){}
+
+    try{
+      const msgs = await apiFetch("/api/messages/"+conv.id);
+      if(activeChatKey !== chatKey("user", conv.id)) return;
+      messagesCache[activeChatKey] = msgs;
+      renderMessages(activeChatKey);
+    }catch(e){ console.error(e); }
+  }
+
+  renderChatList();
+  loadConversations();
+}
+
+function updateHeaderStatus(online){
+  const el = document.getElementById("headerStatus");
+  if(!el) return;
+  el.textContent = online ? "в сети" : "не в сети";
+  el.classList.toggle("online", !!online);
+}
+
+function updateGroupHeader(){
+  if(!isGroupChat()) return;
+  const nameEl = document.querySelector(".chat-header .name");
+  if(nameEl) nameEl.textContent = activeChat.displayName || "";
+  const el = document.getElementById("headerStatus");
+  if(el){
+    el.classList.remove("online");
+    const n = activeChat.members ? activeChat.members.length : (activeChat.membersCount || 0);
+    el.textContent = n ? `Участников: ${n}` : "Группа";
+  }
+}
+
+function renderMediaContent(m){
+  if(!m.mediaUrl) return "";
+  if(m.type === "image"){
+    return `<img class="msg-image" src="${m.mediaUrl}" onclick="window.open('${m.mediaUrl}','_blank')">`;
+  }
+  if(m.type === "video"){
+    return `<video class="msg-video" src="${m.mediaUrl}" controls></video>`;
+  }
+  if(m.type === "audio"){
+    return `<audio class="msg-audio" src="${m.mediaUrl}" controls></audio>`;
+  }
+  return `<a class="msg-file" href="${m.mediaUrl}" target="_blank">📎 ${escapeHtml(m.mediaName || "Файл")}</a>`;
+}
+
+function findMessageById(id){
+  for(const uid in messagesCache){
+    const m = messagesCache[uid].find(m => m.id === id);
+    if(m) return m;
+  }
+  return null;
+}
+
+function replyAuthorName(replyTo){
+  if(!replyTo) return "";
+  if(replyTo.from === currentUser.id) return "Вы";
+  if(replyTo.fromName) return replyTo.fromName;
+  const conv = conversations.find(c => c.type === "user" && c.id === replyTo.from);
+  if(conv) return conv.displayName;
+  if(activeChat && activeChat.members){
+    const member = activeChat.members.find(x => x.id === replyTo.from);
+    if(member) return member.displayName;
+  }
+  return "Собеседник";
+}
+
+function replyPreviewText(m){
+  if(m.deleted) return "Сообщение удалено";
+  if(m.type && m.type !== "text"){
+    const labels = { image: "📷 Фото", video: "🎥 Видео", audio: "🎵 Аудио" };
+    const label = labels[m.type] || "📎 Файл";
+    return m.text ? label + " " + m.text : label;
+  }
+  return m.text || "";
+}
+
+function renderReplyQuote(replyTo){
+  if(!replyTo) return "";
+  return `
+    <div class="reply-quote" onclick="scrollToMessage(${replyTo.id})" title="Перейти к сообщению">
+      <span class="reply-quote-name">${escapeHtml(replyAuthorName(replyTo))}</span>
+      <span class="reply-quote-text">${escapeHtml(replyTo.deleted ? "Сообщение удалено" : (replyTo.text || ""))}</span>
+    </div>`;
+}
+
+function renderMessages(key){
+  const container = document.getElementById("messages");
+  if(!container) return;
+  const isGroup = key.indexOf("g:") === 0;
+  const msgs = messagesCache[key] || [];
+  container.innerHTML = msgs.map((m, i) => {
+    const isOut = m.from===currentUser.id;
+    const bubbleClasses = ["bubble", isOut?"out":"in"];
+    if(m.deleted) bubbleClasses.push("deleted");
+
+    let inner = "";
+    if(m.deleted){
+      inner = `🚫 Сообщение удалено`;
+    } else {
+      if(isGroup && !isOut){
+        const prev = msgs[i-1];
+        if(!prev || prev.from !== m.from){
+          inner += `<span class="sender-name">${escapeHtml(m.fromName || "Участник")}</span>`;
+        }
+      }
+      inner += renderReplyQuote(m.replyTo);
+      inner += renderMediaContent(m);
+      if(m.text) inner += escapeHtml(m.text);
+    }
+
+    const actions = (!m.deleted) ? `
+      <div class="msg-actions">
+        <button class="msg-action-btn" onclick="startReply(${m.id})" title="Ответить">↩️</button>
+        ${isOut && m.type === "text" ? `<button class="msg-action-btn" onclick="editMessage(${m.id})" title="Редактировать">✏️</button>` : ""}
+        <button class="msg-action-btn" onclick="deleteMessage(${m.id}, false)" title="Удалить у себя">🗑️</button>
+        ${isOut ? `<button class="msg-action-btn" onclick="deleteMessage(${m.id}, true)" title="Удалить у всех">❌</button>` : ""}
+      </div>
+    ` : "";
+
+    return `
+      <div class="msg-row ${isOut?'out':'in'}" data-id="${m.id}" ondblclick="startReply(${m.id})">
+        ${actions}
+        <div class="${bubbleClasses.join(' ')}">
+          ${inner}
+          <span class="meta">${m.edited ? '<span class="edited-tag">изменено</span>' : ''} ${fmtTime(m.createdAt)}</span>
+        </div>
+      </div>
+    `;
+  }).join("");
+  container.scrollTop = container.scrollHeight;
+}
+
+/* ===================== REPLY ===================== */
+function startReply(id){
+  const msg = findMessageById(id);
+  if(!msg || msg.deleted) return;
+  replyingTo = msg;
+
+  const bar = document.getElementById("replyBar");
+  if(!bar) return;
+  document.getElementById("replyBarName").textContent = replyAuthorName(msg);
+  document.getElementById("replyBarText").textContent = replyPreviewText(msg);
+  bar.classList.remove("hidden");
+
+  const input = document.getElementById("msgInput");
+  if(input) input.focus();
+}
+
+function cancelReply(){
+  replyingTo = null;
+  const bar = document.getElementById("replyBar");
+  if(bar) bar.classList.add("hidden");
+}
+
+function scrollToMessage(id){
+  const container = document.getElementById("messages");
+  if(!container) return;
+  const row = container.querySelector(`.msg-row[data-id="${id}"]`);
+  if(!row) return;
+  row.scrollIntoView({ behavior: "smooth", block: "center" });
+  row.classList.remove("highlight");
+  // перезапуск анимации
+  void row.offsetWidth;
+  row.classList.add("highlight");
+  setTimeout(()=> row.classList.remove("highlight"), 1500);
+}
+
+/* ===================== ATTACHMENTS ===================== */
+function handleAttachFile(e){
+  const file = e.target.files[0];
+  if(!file) return;
+
+  let type = "file";
+  if(file.type.startsWith("image/")) type = "image";
+  else if(file.type.startsWith("video/")) type = "video";
+  else if(file.type.startsWith("audio/")) type = "audio";
+
+  pendingAttachment = { file, type };
+
+  const previewEl = document.getElementById("attachPreview");
+  previewEl.classList.remove("hidden");
+
+  if(type === "image"){
+    const url = URL.createObjectURL(file);
+    previewEl.innerHTML = `<img src="${url}"> <span>${escapeHtml(file.name)}</span> <button class="cancel-attach" onclick="cancelAttachment()">✕</button>`;
+  } else {
+    previewEl.innerHTML = `<span>📎 ${escapeHtml(file.name)}</span> <button class="cancel-attach" onclick="cancelAttachment()">✕</button>`;
+  }
+}
+
+function cancelAttachment(){
+  pendingAttachment = null;
+  const previewEl = document.getElementById("attachPreview");
+  if(previewEl){ previewEl.classList.add("hidden"); previewEl.innerHTML = ""; }
+  const fileInput = document.getElementById("attachFileInput");
+  if(fileInput) fileInput.value = "";
+}
+
+/* ===================== SEND MESSAGE ===================== */
+function getSelectedFile(){
+  // Запасной путь: если обработчик change почему-то не сработал,
+  // берём файл прямо из input в момент отправки.
+  const fileInput = document.getElementById("attachFileInput");
+  const file = fileInput && fileInput.files && fileInput.files[0];
+  if(!file) return null;
+  let type = "file";
+  if(file.type.startsWith("image/")) type = "image";
+  else if(file.type.startsWith("video/")) type = "video";
+  else if(file.type.startsWith("audio/")) type = "audio";
+  return { file, type };
+}
+
+async function sendMessage(){
+  const input = document.getElementById("msgInput");
+  if(!input || !activeChat) return;
+  const text = input.value.trim();
+
+  // Файл можно отправить без текста: проверяем вложение раньше текста
+  const attachment = pendingAttachment || getSelectedFile();
+
+  if(attachment){
+    pendingAttachment = attachment;
+    const sendBtn = document.getElementById("sendBtn");
+    sendBtn.disabled = true;
+    sendBtn.textContent = "...";
+    try{
+      const formData = new FormData();
+      formData.append("file", pendingAttachment.file);
+      const uploaded = await apiUpload("/api/upload/media", formData);
+      socket.emit("send_message", Object.assign({
+        type: uploaded.type,
+        mediaUrl: uploaded.url,
+        mediaName: uploaded.name,
+        text: text || "",
+        replyTo: replyingTo ? replyingTo.id : null,
+      }, isGroupChat() ? { groupId: activeChat.id } : { to: activeChat.id }));
+      cancelAttachment();
+      cancelReply();
+      input.value = "";
+    }catch(err){
+      alert("Ошибка загрузки файла: " + err.message);
+    }finally{
+      sendBtn.disabled = false;
+      sendBtn.textContent = "➤";
+    }
+    return;
+  }
+
+  if(!text || !activeChat) return;
+  socket.emit("send_message", Object.assign({
+    text,
+    type: "text",
+    replyTo: replyingTo ? replyingTo.id : null,
+  }, isGroupChat() ? { groupId: activeChat.id } : { to: activeChat.id }));
+  input.value = "";
+  cancelReply();
+}
+
+/* ===================== EDIT / DELETE MESSAGES ===================== */
+async function editMessage(id){
+  let msg = null;
+  for(const uid in messagesCache){
+    msg = messagesCache[uid].find(m => m.id === id);
+    if(msg) break;
+  }
+  if(!msg) return;
+
+  const newText = prompt("Редактировать сообщение:", msg.text);
+  if(newText === null || !newText.trim() || newText === msg.text) return;
+
+  try{
+    await apiFetch(`/api/messages/${id}`, { method: "PUT", body: JSON.stringify({ text: newText.trim() }) });
+  }catch(err){
+    alert("Не удалось отредактировать: " + err.message);
+  }
+}
+
+async function deleteMessage(id, everyone){
+  const confirmMsg = everyone ? "Удалить сообщение у всех участников чата?" : "Удалить сообщение только у себя?";
+  if(!confirm(confirmMsg)) return;
+
+  try{
+    await apiFetch(`/api/messages/${id}?mode=${everyone ? "everyone" : "me"}`, { method: "DELETE" });
+    if(!everyone){
+      // локально сразу убираем из своего кэша (сервер не пришлёт событие для этого случая себе так же явно)
+      for(const uid in messagesCache){
+        const idx = messagesCache[uid].findIndex(m => m.id === id);
+        if(idx !== -1){ messagesCache[uid].splice(idx, 1); break; }
+      }
+      if(activeChatKey) renderMessages(activeChatKey);
+      loadConversations();
+    }
+  }catch(err){
+    alert("Не удалось удалить: " + err.message);
+  }
+}
+
+/* expose to window for inline onclick handlers */
+window.editMessage = editMessage;
+window.deleteMessage = deleteMessage;
+window.cancelAttachment = cancelAttachment;
+window.startReply = startReply;
+window.cancelReply = cancelReply;
+window.scrollToMessage = scrollToMessage;
+
+/* ===================== GROUPS UI ===================== */
+const createGroupModal = document.getElementById("createGroupModal");
+const addMembersModal = document.getElementById("addMembersModal");
+const groupInfoModal = document.getElementById("groupInfoModal");
+
+let allUsersCache = null;
+let groupPickerSelected = new Set();
+let addMembersSelected = new Set();
+let addMembersGroupId = null;
+let addMembersAvailable = [];
+
+function userAvatarEl(user){
+  const div = document.createElement("div");
+  div.className = "picker-avatar";
+  if(user.avatarUrl){
+    div.innerHTML = `<img src="${user.avatarUrl}" alt="">`;
+  } else {
+    div.style.background = user.color || "#888";
+    div.textContent = initials(user.displayName || "");
+  }
+  return div;
+}
+
+function renderUserPicker(container, users, selected, filter, onChange){
+  container.innerHTML = "";
+  const q = (filter || "").trim().toLowerCase();
+  const list = users.filter(u =>
+    !q ||
+    (u.displayName || "").toLowerCase().includes(q) ||
+    (u.username || "").toLowerCase().includes(q)
+  );
+  if(list.length === 0){
+    container.innerHTML = `<div class="picker-empty">Никого не найдено</div>`;
+    return;
+  }
+  list.forEach(u=>{
+    const row = document.createElement("div");
+    row.className = "picker-item" + (selected.has(u.id) ? " checked" : "");
+
+    row.appendChild(userAvatarEl(u));
+
+    const name = document.createElement("div");
+    name.className = "picker-name";
+    name.textContent = u.displayName + (u.username ? "  @" + u.username : "");
+    row.appendChild(name);
+
+    const check = document.createElement("div");
+    check.className = "picker-check";
+    check.textContent = selected.has(u.id) ? "✓" : "";
+    row.appendChild(check);
+
+    row.onclick = () => {
+      if(selected.has(u.id)) selected.delete(u.id); else selected.add(u.id);
+      renderUserPicker(container, users, selected, filter, onChange);
+      if(onChange) onChange();
+    };
+    container.appendChild(row);
+  });
+}
+
+async function ensureAllUsers(){
+  if(!allUsersCache){
+    allUsersCache = await apiFetch("/api/users/all");
+  }
+  return allUsersCache;
+}
+
+function updateCreateGroupHint(){
+  const hint = document.getElementById("groupSelectedHint");
+  if(hint){
+    hint.textContent = groupPickerSelected.size
+      ? `Выбрано участников: ${groupPickerSelected.size}`
+      : "Выберите хотя бы одного участника";
+  }
+}
+
+document.getElementById("newGroupBtn").onclick = async () => {
+  allUsersCache = null;
+  groupPickerSelected = new Set();
+  document.getElementById("createGroupError").textContent = "";
+  document.getElementById("groupNameInput").value = "";
+  document.getElementById("groupMemberSearch").value = "";
+
+  const listEl = document.getElementById("groupMemberList");
+  listEl.innerHTML = `<div class="picker-empty">Загрузка...</div>`;
+  createGroupModal.classList.remove("hidden");
+  updateCreateGroupHint();
+
+  try{
+    const users = await ensureAllUsers();
+    if(createGroupModal.classList.contains("hidden")) return;
+    renderUserPicker(listEl, users, groupPickerSelected, "", updateCreateGroupHint);
+  }catch(e){
+    listEl.innerHTML = `<div class="picker-empty">Не удалось загрузить список</div>`;
+  }
+  document.getElementById("groupNameInput").focus();
+};
+
+document.getElementById("closeCreateGroupBtn").onclick = () => createGroupModal.classList.add("hidden");
+createGroupModal.addEventListener("click", e => { if(e.target === createGroupModal) createGroupModal.classList.add("hidden"); });
+
+document.getElementById("groupMemberSearch").addEventListener("input", async e => {
+  try{
+    const users = await ensureAllUsers();
+    renderUserPicker(document.getElementById("groupMemberList"), users, groupPickerSelected, e.target.value, updateCreateGroupHint);
+  }catch(err){}
+});
+
+document.getElementById("createGroupForm").addEventListener("submit", async e => {
+  e.preventDefault();
+  const errEl = document.getElementById("createGroupError");
+  errEl.textContent = "";
+
+  const name = document.getElementById("groupNameInput").value.trim();
+  if(!name){ errEl.textContent = "Введите название группы"; return; }
+  if(groupPickerSelected.size === 0){ errEl.textContent = "Выберите хотя бы одного участника"; return; }
+
+  const btn = e.target.querySelector("button[type=submit]");
+  if(btn){ btn.disabled = true; btn.textContent = "Создаём..."; }
+
+  try{
+    const group = await apiFetch("/api/groups", {
+      method: "POST",
+      body: JSON.stringify({ name, memberIds: [...groupPickerSelected] }),
+    });
+    createGroupModal.classList.add("hidden");
+    allUsersCache = null;
+    await loadConversations();
+
+    const conv = conversations.find(c => c.type === "group" && c.id === group.id)
+      || Object.assign({}, group, { type: "group", key: chatKey("group", group.id) });
+    openChat(conv);
+  }catch(err){
+    errEl.textContent = err.message;
+  }finally{
+    if(btn){ btn.disabled = false; btn.textContent = "Создать группу"; }
+  }
+});
+
+/* ---------- Информация о группе ---------- */
+function openGroupInfo(){
+  if(!isGroupChat()) return;
+  groupInfoModal.classList.remove("hidden");
+  renderGroupInfo();
+}
+document.getElementById("closeGroupInfoBtn").onclick = () => groupInfoModal.classList.add("hidden");
+groupInfoModal.addEventListener("click", e => { if(e.target === groupInfoModal) groupInfoModal.classList.add("hidden"); });
+
+function renderGroupInfo(){
+  const body = document.getElementById("groupInfoBody");
+  if(!body || !isGroupChat()) return;
+
+  const g = activeChat;
+  const members = g.members || [];
+  const mine = members.find(m => m.id === currentUser.id);
+  const iAmOwner = !!g.isOwner || (mine && mine.role === "owner");
+
+  body.innerHTML = `
+    <div class="group-info-head">
+      <div class="group-info-avatar" id="groupInfoAvatar"></div>
+      <div style="min-width:0;">
+        <div class="group-info-title">${escapeHtml(g.displayName || "")}</div>
+        <div class="group-info-sub">Участников: ${members.length || g.membersCount || 0}</div>
+      </div>
+    </div>
+    <div class="group-info-actions">
+      ${iAmOwner
+        ? `<label class="upload-btn">Сменить аватарку<input type="file" id="groupAvatarInput" accept="image/*" hidden></label>
+           <button id="renameGroupBtn">Переименовать</button>`
+        : ""}
+      <button id="addGroupMembersBtn">Добавить участников</button>
+    </div>
+    <div id="groupMembersList"></div>
+    <hr class="modal-divider">
+    <div class="group-info-actions">
+      ${iAmOwner
+        ? `<button class="danger" id="deleteGroupBtn">Удалить группу</button>`
+        : `<button class="danger" id="leaveGroupBtn">Покинуть группу</button>`}
+    </div>
+  `;
+
+  setAvatarBg(document.getElementById("groupInfoAvatar"), g);
+
+  const listEl = document.getElementById("groupMembersList");
+  if(members.length === 0){
+    listEl.innerHTML = `<div class="hint">Список участников недоступен</div>`;
+  }
+  members.forEach(m=>{
+    const row = document.createElement("div");
+    row.className = "group-member-row";
+
+    const av = document.createElement("div");
+    av.className = "avatar";
+    setAvatarBg(av, m);
+
+    const nm = document.createElement("div");
+    nm.className = "member-name";
+    nm.textContent = m.displayName + (m.id === currentUser.id ? " (вы)" : "");
+
+    const role = document.createElement("div");
+    role.className = "member-role";
+    role.textContent = m.role === "owner" ? "владелец" : "";
+
+    row.appendChild(av);
+    row.appendChild(nm);
+    row.appendChild(role);
+
+    if(iAmOwner && m.role !== "owner"){
+      const rm = document.createElement("button");
+      rm.className = "remove-member";
+      rm.title = "Удалить из группы";
+      rm.textContent = "✕";
+      rm.onclick = () => removeGroupMember(m.id, m.displayName);
+      row.appendChild(rm);
+    }
+    listEl.appendChild(row);
+  });
+
+  if(iAmOwner){
+    document.getElementById("groupAvatarInput").addEventListener("change", uploadGroupAvatar);
+    document.getElementById("renameGroupBtn").onclick = renameGroup;
+    document.getElementById("deleteGroupBtn").onclick = deleteGroup;
+  } else {
+    document.getElementById("leaveGroupBtn").onclick = leaveGroup;
+  }
+  document.getElementById("addGroupMembersBtn").onclick = openAddMembers;
+}
+
+async function uploadGroupAvatar(e){
+  const file = e.target.files[0];
+  if(!file || !isGroupChat()) return;
+  try{
+    const formData = new FormData();
+    formData.append("avatar", file);
+    await apiUpload(`/api/groups/${activeChat.id}/avatar`, formData);
+    await refreshActiveGroup();
+    loadConversations();
+  }catch(err){
+    alert("Не удалось загрузить аватарку группы: " + err.message);
+  }
+}
+
+async function renameGroup(){
+  if(!isGroupChat()) return;
+  const name = prompt("Название группы:", activeChat.displayName || "");
+  if(name === null) return;
+  const trimmed = name.trim();
+  if(!trimmed) return;
+  try{
+    await apiFetch(`/api/groups/${activeChat.id}`, { method: "PUT", body: JSON.stringify({ name: trimmed }) });
+    activeChat.displayName = trimmed;
+    updateGroupHeader();
+    renderGroupInfo();
+    loadConversations();
+  }catch(err){
+    alert("Не удалось переименовать группу: " + err.message);
+  }
+}
+
+async function deleteGroup(){
+  if(!isGroupChat()) return;
+  if(!confirm(`Удалить группу «${activeChat.displayName}» со всеми сообщениями?`)) return;
+  try{
+    await apiFetch(`/api/groups/${activeChat.id}`, { method: "DELETE" });
+    groupInfoModal.classList.add("hidden");
+    closeChatView();
+    loadConversations();
+  }catch(err){
+    alert("Не удалось удалить группу: " + err.message);
+  }
+}
+
+async function leaveGroup(){
+  if(!isGroupChat()) return;
+  if(!confirm(`Покинуть группу «${activeChat.displayName}»?`)) return;
+  try{
+    await apiFetch(`/api/groups/${activeChat.id}/members/${currentUser.id}`, { method: "DELETE" });
+    groupInfoModal.classList.add("hidden");
+    closeChatView();
+    loadConversations();
+  }catch(err){
+    alert("Не удалось покинуть группу: " + err.message);
+  }
+}
+
+async function removeGroupMember(userId, name){
+  if(!isGroupChat()) return;
+  if(!confirm(`Удалить ${name} из группы?`)) return;
+  try{
+    await apiFetch(`/api/groups/${activeChat.id}/members/${userId}`, { method: "DELETE" });
+    await refreshActiveGroup();
+    renderGroupInfo();
+    loadConversations();
+  }catch(err){
+    alert("Не удалось удалить участника: " + err.message);
+  }
+}
+
+/* ---------- Добавление участников ---------- */
+function openAddMembers(){
+  if(!isGroupChat()) return;
+  allUsersCache = null;
+  addMembersGroupId = activeChat.id;
+  addMembersSelected = new Set();
+  addMembersAvailable = [];
+  document.getElementById("addMembersError").textContent = "";
+  document.getElementById("addMemberSearch").value = "";
+
+  const listEl = document.getElementById("addMemberList");
+  listEl.innerHTML = `<div class="picker-empty">Загрузка...</div>`;
+  addMembersModal.classList.remove("hidden");
+
+  ensureAllUsers().then(users => {
+    if(addMembersModal.classList.contains("hidden")) return;
+    const memberIds = new Set((activeChat.members || []).map(m => m.id));
+    addMembersAvailable = users.filter(u => !memberIds.has(u.id));
+    renderUserPicker(listEl, addMembersAvailable, addMembersSelected, "", null);
+  }).catch(()=>{
+    listEl.innerHTML = `<div class="picker-empty">Не удалось загрузить список</div>`;
+  });
+}
+
+document.getElementById("closeAddMembersBtn").onclick = () => addMembersModal.classList.add("hidden");
+addMembersModal.addEventListener("click", e => { if(e.target === addMembersModal) addMembersModal.classList.add("hidden"); });
+
+document.getElementById("addMemberSearch").addEventListener("input", e => {
+  renderUserPicker(
+    document.getElementById("addMemberList"),
+    addMembersAvailable,
+    addMembersSelected,
+    e.target.value,
+    null
+  );
+});
+
+document.getElementById("confirmAddMembersBtn").onclick = async () => {
+  const errEl = document.getElementById("addMembersError");
+  errEl.textContent = "";
+  if(!addMembersGroupId) return;
+  if(addMembersSelected.size === 0){ errEl.textContent = "Выберите хотя бы одного участника"; return; }
+
+  const btn = document.getElementById("confirmAddMembersBtn");
+  btn.disabled = true;
+  btn.textContent = "Добавляем...";
+  try{
+    await apiFetch(`/api/groups/${addMembersGroupId}/members`, {
+      method: "POST",
+      body: JSON.stringify({ memberIds: [...addMembersSelected] }),
+    });
+    addMembersModal.classList.add("hidden");
+    if(isGroupChat() && activeChat.id === addMembersGroupId){
+      await refreshActiveGroup();
+      renderGroupInfo();
+    }
+    loadConversations();
+  }catch(err){
+    errEl.textContent = err.message;
+  }finally{
+    btn.disabled = false;
+    btn.textContent = "Добавить";
+  }
+};
+
+/* ===================== PROFILE SETTINGS ===================== */
+const settingsModal = document.getElementById("settingsModal");
+
+function fillProfileForm(){
+  document.getElementById("profileDisplayName").value = currentUser.displayName || "";
+  document.getElementById("profileUsername").value = currentUser.username || "";
+  document.getElementById("profileEmail").value = currentUser.email || "";
+  document.getElementById("profileError").textContent = "";
+  document.getElementById("profileSuccess").textContent = "";
+}
+
+document.getElementById("settingsBtn").onclick = () => {
+  setAvatarBg(document.getElementById("avatarPreview"), currentUser);
+  fillProfileForm();
+
+  const impersonating = !!localStorage.getItem("adminToken");
+  const deleteForm = document.getElementById("deleteAccountForm");
+  const deleteHint = document.getElementById("deleteAccountHint");
+  if(deleteForm) deleteForm.classList.toggle("hidden", impersonating);
+  if(deleteHint){
+    deleteHint.textContent = impersonating
+      ? "Удаление аккаунта недоступно в режиме администратора."
+      : "Аккаунт, переписка и созданные группы будут удалены безвозвратно.";
+  }
+  document.getElementById("deleteAccountError").textContent = "";
+
+  loadSessions();
+  settingsModal.classList.remove("hidden");
+};
+document.getElementById("closeSettingsBtn").onclick = () => settingsModal.classList.add("hidden");
+settingsModal.addEventListener("click", e => { if(e.target === settingsModal) settingsModal.classList.add("hidden"); });
+
+document.getElementById("avatarFileInput").addEventListener("change", async e => {
+  const file = e.target.files[0];
+  if(!file) return;
+  try{
+    const formData = new FormData();
+    formData.append("avatar", file);
+    const result = await apiUpload("/api/upload/avatar", formData);
+    currentUser.avatarUrl = result.avatarUrl;
+    setAvatarBg(document.getElementById("avatarPreview"), currentUser);
+    setAvatarBg(document.getElementById("myAvatar"), currentUser);
+    if(activeChatKey) renderMessages(activeChatKey);
+    loadConversations();
+  }catch(err){
+    alert("Не удалось загрузить аватарку: " + err.message);
+  }
+});
+
+/* Сохранение имени, логина и email */
+document.getElementById("profileForm").addEventListener("submit", async e => {
+  e.preventDefault();
+  const btn = e.target.querySelector('button[type="submit"]');
+  const errEl = document.getElementById("profileError");
+  const successEl = document.getElementById("profileSuccess");
+  errEl.textContent = "";
+  successEl.textContent = "";
+
+  const displayName = document.getElementById("profileDisplayName").value.trim();
+  const username = document.getElementById("profileUsername").value.trim();
+  const email = document.getElementById("profileEmail").value.trim();
+
+  btn.disabled = true;
+  const oldLabel = btn.textContent;
+  btn.textContent = "Сохранение...";
+  try{
+    const data = await apiFetch("/api/account", {
+      method: "PUT",
+      body: JSON.stringify({ displayName, username, email }),
+    });
+    currentUser = Object.assign({}, currentUser, data.user);
+    document.getElementById("myName").textContent = currentUser.displayName;
+    setAvatarBg(document.getElementById("myAvatar"), currentUser);
+    setAvatarBg(document.getElementById("avatarPreview"), currentUser);
+    successEl.textContent = "Изменения сохранены";
+    loadConversations();
+  }catch(err){
+    errEl.textContent = err.message;
+  }finally{
+    btn.disabled = false;
+    btn.textContent = oldLabel;
+  }
+});
+
+document.getElementById("changePasswordForm").addEventListener("submit", async e => {
+  e.preventDefault();
+  const currentPassword = document.getElementById("currentPasswordInput").value;
+  const newPassword = document.getElementById("newPasswordInput").value;
+  const errEl = document.getElementById("changePasswordError");
+  const successEl = document.getElementById("changePasswordSuccess");
+  errEl.textContent = "";
+  successEl.textContent = "";
+
+  try{
+    await apiFetch("/api/change-password", { method: "POST", body: JSON.stringify({ currentPassword, newPassword }) });
+    successEl.textContent = "Пароль успешно изменён!";
+    document.getElementById("changePasswordForm").reset();
+  }catch(err){
+    errEl.textContent = err.message;
+  }
+});
+
+/* Удаление своего аккаунта */
+document.getElementById("deleteAccountForm").addEventListener("submit", async e => {
+  e.preventDefault();
+  const errEl = document.getElementById("deleteAccountError");
+  errEl.textContent = "";
+
+  if(localStorage.getItem("adminToken")){
+    errEl.textContent = "Недоступно в режиме администратора.";
+    return;
+  }
+
+  const password = document.getElementById("deleteAccountPassword").value;
+  if(!confirm("Удалить аккаунт навсегда? Это действие необратимо.")) return;
+  if(!confirm("Точно удалить? Переписка и созданные группы тоже будут удалены.")) return;
+
+  const btn = document.getElementById("deleteAccountBtn");
+  btn.disabled = true;
+  btn.textContent = "Удаление...";
+  try{
+    await apiFetch("/api/account", { method: "DELETE", body: JSON.stringify({ password }) });
+    localStorage.removeItem("token");
+    localStorage.removeItem("adminToken");
+    localStorage.removeItem("adminName");
+    document.body.classList.remove("impersonating");
+    if(socket) socket.disconnect();
+    location.reload();
+  }catch(err){
+    errEl.textContent = err.message;
+    btn.disabled = false;
+    btn.textContent = "Удалить аккаунт навсегда";
+  }
+});
+
+/* ===================== АКТИВНЫЕ СЕАНСЫ ===================== */
+let sessionsCache = [];
+
+function fmtLastSeen(ts){
+  if(!ts) return "неизвестно";
+  const diff = Date.now() - ts;
+  if(diff < 60 * 1000) return "только что";
+  if(diff < 60 * 60 * 1000) return Math.floor(diff / 60000) + " мин назад";
+  if(diff < 24 * 60 * 60 * 1000) return Math.floor(diff / 3600000) + " ч назад";
+  const d = new Date(ts);
+  return d.toLocaleDateString("ru-RU", { day: "numeric", month: "short" }) + ", " + fmtTime(ts);
+}
+
+function sessionDeviceLabel(s){
+  const parts = [s.browser, s.os].filter(Boolean);
+  return parts.length ? parts.join(" · ") : "Неизвестное устройство";
+}
+
+async function loadSessions(){
+  const list = document.getElementById("sessionsList");
+  if(!list) return;
+  const errEl = document.getElementById("sessionsError");
+  const okEl = document.getElementById("sessionsSuccess");
+  if(errEl) errEl.textContent = "";
+  if(okEl) okEl.textContent = "";
+  list.innerHTML = `<div class="sessions-empty">Загрузка...</div>`;
+
+  try{
+    sessionsCache = await apiFetch("/api/sessions");
+    renderSessions();
+  }catch(err){
+    list.innerHTML = `<div class="sessions-empty">Не удалось загрузить список устройств</div>`;
+    if(errEl) errEl.textContent = err.message;
+  }
+}
+
+function renderSessions(){
+  const list = document.getElementById("sessionsList");
+  const btn = document.getElementById("revokeOtherSessionsBtn");
+  if(!list || !btn) return;
+
+  const others = sessionsCache.filter(s => !s.current);
+  btn.disabled = others.length === 0;
+  btn.textContent = others.length
+    ? `Завершить все другие сеансы (${others.length})`
+    : "Других активных сеансов нет";
+
+  if(sessionsCache.length === 0){
+    list.innerHTML = `<div class="sessions-empty">Нет активных сеансов</div>`;
+    return;
+  }
+
+  list.innerHTML = "";
+  sessionsCache.forEach(s => {
+    const row = document.createElement("div");
+    row.className = "session-row" + (s.current ? " current" : "");
+
+    const icon = document.createElement("div");
+    icon.className = "session-icon";
+    icon.textContent = s.deviceType === "mobile" ? "📱" : s.deviceType === "tablet" ? "📲" : "💻";
+
+    const info = document.createElement("div");
+    info.className = "session-info";
+
+    const title = document.createElement("div");
+    title.className = "session-title";
+    const nameEl = document.createElement("span");
+    nameEl.textContent = sessionDeviceLabel(s);
+    title.appendChild(nameEl);
+
+    if(s.current){
+      const badge = document.createElement("span");
+      badge.className = "session-current-badge";
+      badge.textContent = "это устройство";
+      title.appendChild(badge);
+    }
+
+    const meta = document.createElement("div");
+    meta.className = "session-meta";
+    meta.textContent = (s.ip ? `IP: ${s.ip} · ` : "") + `активность: ${fmtLastSeen(s.lastSeenAt)}`;
+
+    info.append(title, meta);
+    row.append(icon, info);
+
+    if(!s.current){
+      const kill = document.createElement("button");
+      kill.type = "button";
+      kill.className = "session-kill-btn";
+      kill.textContent = "Завершить";
+      kill.onclick = () => revokeSession(s);
+      row.appendChild(kill);
+    }
+
+    list.appendChild(row);
+  });
+}
+
+async function revokeSession(s){
+  if(s.current) return;
+  if(!confirm(`Завершить сеанс «${sessionDeviceLabel(s)}»?`)) return;
+
+  const errEl = document.getElementById("sessionsError");
+  const okEl = document.getElementById("sessionsSuccess");
+  if(errEl) errEl.textContent = "";
+  if(okEl) okEl.textContent = "";
+
+  try{
+    await apiFetch("/api/sessions/" + encodeURIComponent(s.id), { method: "DELETE" });
+    await loadSessions();
+    const ok = document.getElementById("sessionsSuccess");
+    if(ok) ok.textContent = "Сеанс завершён";
+  }catch(err){
+    if(errEl) errEl.textContent = err.message;
+  }
+}
+
+document.getElementById("revokeOtherSessionsBtn").onclick = async () => {
+  const others = sessionsCache.filter(s => !s.current);
+  if(others.length === 0) return;
+  if(!confirm(`Завершить все другие сеансы (${others.length})? На этих устройствах потребуется войти заново.`)) return;
+
+  const errEl = document.getElementById("sessionsError");
+  const okEl = document.getElementById("sessionsSuccess");
+  if(errEl) errEl.textContent = "";
+  if(okEl) okEl.textContent = "";
+
+  try{
+    const data = await apiFetch("/api/sessions/revoke-others", { method: "POST" });
+    await loadSessions();
+    const ok = document.getElementById("sessionsSuccess");
+    if(ok) ok.textContent = `Завершено сеансов: ${data.revoked}`;
+  }catch(err){
+    if(errEl) errEl.textContent = err.message;
+  }
+};
+
+/* ===================== ADMIN PANEL ===================== */
+const adminModal = document.getElementById("adminModal");
+let adminUsersCache = [];
+
+document.getElementById("adminBtn").onclick = () => openAdminPanel();
+document.getElementById("closeAdminBtn").onclick = () => adminModal.classList.add("hidden");
+adminModal.addEventListener("click", e => { if(e.target === adminModal) adminModal.classList.add("hidden"); });
+document.getElementById("adminSearch").addEventListener("input", renderAdminUsers);
+
+document.getElementById("returnToAdminBtn").onclick = returnToAdmin;
+
+async function openAdminPanel(){
+  document.getElementById("adminSearch").value = "";
+  const list = document.getElementById("adminUserList");
+  list.innerHTML = `<div class="picker-empty">Загрузка...</div>`;
+  adminModal.classList.remove("hidden");
+  try{
+    adminUsersCache = await apiFetch("/api/admin/users");
+    renderAdminUsers();
+  }catch(err){
+    list.innerHTML = `<div class="picker-empty">${escapeHtml(err.message)}</div>`;
+  }
+}
+
+function renderAdminUsers(){
+  const list = document.getElementById("adminUserList");
+  const q = document.getElementById("adminSearch").value.trim().toLowerCase();
+  const users = adminUsersCache.filter(u =>
+    !q ||
+    (u.displayName || "").toLowerCase().includes(q) ||
+    (u.username || "").toLowerCase().includes(q)
+  );
+
+  if(users.length === 0){
+    list.innerHTML = `<div class="picker-empty">Пользователи не найдены</div>`;
+    return;
+  }
+
+  list.innerHTML = "";
+  users.forEach(u => {
+    const row = document.createElement("div");
+    row.className = "admin-user-row clickable";
+    row.title = "Посмотреть аккаунт";
+    row.onclick = () => openAdminUser(u.id);
+
+    const av = document.createElement("div");
+    av.className = "avatar";
+    setAvatarBg(av, u);
+
+    const info = document.createElement("div");
+    info.className = "admin-user-info";
+    const badges = [];
+    if(u.isAdmin) badges.push('<span class="admin-badge">админ</span>');
+    if(u.id === currentUser.id) badges.push('<span class="admin-badge">вы</span>');
+    info.innerHTML = `
+      <div class="admin-user-name">${escapeHtml(u.displayName)}${badges.join("")}</div>
+      <div class="admin-user-login">@${escapeHtml(u.username)} · id ${u.id}</div>
+    `;
+
+    const meta = document.createElement("div");
+    meta.className = "admin-user-meta";
+    meta.innerHTML = `${u.messagesCount} сообщ.<br>${u.groupsCount} групп`;
+
+    const btn = document.createElement("button");
+    btn.className = "admin-login-btn";
+    btn.onclick = e => { e.stopPropagation(); };
+    if(u.id === currentUser.id){
+      btn.disabled = true;
+      btn.textContent = "Это вы";
+    } else {
+      btn.textContent = "Войти";
+      btn.onclick = e => { e.stopPropagation(); impersonateUser(u); };
+    }
+
+    row.append(av, info, meta, btn);
+    list.appendChild(row);
+  });
+}
+
+async function impersonateUser(u){
+  if(!confirm(`Войти в аккаунт «${u.displayName}» (@${u.username})?`)) return;
+  try{
+    const data = await apiFetch(`/api/admin/impersonate/${u.id}`, { method: "POST" });
+
+    // Сохраняем исходную админскую сессию, чтобы можно было вернуться
+    if(!localStorage.getItem("adminToken")){
+      localStorage.setItem("adminToken", getToken());
+      localStorage.setItem("adminName", currentUser.displayName || currentUser.username);
+    }
+    localStorage.setItem("token", data.token);
+    if(socket) socket.disconnect();
+    location.reload();
+  }catch(err){
+    alert("Не удалось войти в аккаунт: " + err.message);
+  }
+}
+
+function returnToAdmin(){
+  const adminToken = localStorage.getItem("adminToken");
+  if(!adminToken) return;
+  localStorage.setItem("token", adminToken);
+  localStorage.removeItem("adminToken");
+  localStorage.removeItem("adminName");
+  document.body.classList.remove("impersonating");
+  if(socket) socket.disconnect();
+  location.reload();
+}
+
+/* ---------- Просмотр аккаунта пользователя (админ) ---------- */
+const adminUserModal = document.getElementById("adminUserModal");
+
+function closeAdminUserView(){
+  adminUserModal.classList.add("hidden");
+  adminModal.classList.remove("hidden");
+}
+
+document.getElementById("closeAdminUserBtn").onclick = closeAdminUserView;
+adminUserModal.addEventListener("click", e => {
+  if(e.target === adminUserModal) closeAdminUserView();
+});
+
+function fmtDateTime(ts){
+  if(!ts) return "—";
+  const d = new Date(ts);
+  return d.toLocaleDateString("ru-RU", { day: "2-digit", month: "2-digit", year: "numeric" }) + " " + fmtTime(ts);
+}
+
+async function openAdminUser(id){
+  const body = document.getElementById("adminUserBody");
+  body.innerHTML = `<div class="picker-empty">Загрузка...</div>`;
+  adminModal.classList.add("hidden");
+  adminUserModal.classList.remove("hidden");
+  try{
+    const data = await apiFetch("/api/admin/users/" + encodeURIComponent(id));
+    renderAdminUser(data);
+  }catch(err){
+    body.innerHTML = `<div class="picker-empty">${escapeHtml(err.message)}</div>`;
+  }
+}
+
+function renderAdminUser(data){
+  const body = document.getElementById("adminUserBody");
+  const u = data.user;
+  body.innerHTML = "";
+
+  /* Шапка профиля */
+  const head = document.createElement("div");
+  head.className = "account-head";
+
+  const av = document.createElement("div");
+  av.className = "account-avatar";
+  setAvatarBg(av, u);
+
+  const headInfo = document.createElement("div");
+  headInfo.className = "account-head-info";
+
+  const nameEl = document.createElement("div");
+  nameEl.className = "account-name";
+  nameEl.textContent = u.displayName;
+  if(u.isAdmin){
+    const b = document.createElement("span");
+    b.className = "admin-badge";
+    b.textContent = "админ";
+    nameEl.appendChild(b);
+  }
+  if(u.id === currentUser.id){
+    const b = document.createElement("span");
+    b.className = "admin-badge";
+    b.textContent = "вы";
+    nameEl.appendChild(b);
+  }
+
+  const loginEl = document.createElement("div");
+  loginEl.className = "account-login";
+  loginEl.textContent = `@${u.username} · id ${u.id}`;
+
+  headInfo.append(nameEl, loginEl);
+  head.append(av, headInfo);
+
+  /* Факты */
+  const facts = document.createElement("div");
+  facts.className = "account-facts";
+  const addFact = (label, value) => {
+    const item = document.createElement("div");
+    item.className = "account-fact";
+    const l = document.createElement("span");
+    l.textContent = label;
+    const v = document.createElement("b");
+    v.textContent = value;
+    item.append(l, v);
+    facts.appendChild(item);
+  };
+  addFact("Email", u.email || "не указан");
+  addFact("Регистрация", fmtDateTime(u.createdAt));
+  addFact("Сообщений", String(data.stats.messagesCount));
+  addFact("Групп", String(data.stats.groupsCount));
+
+  body.append(head, facts);
+
+  /* Устройства */
+  const sTitle = document.createElement("h3");
+  sTitle.className = "account-section-title";
+  sTitle.textContent = `Активные устройства (${data.sessions.length})`;
+  body.appendChild(sTitle);
+
+  if(data.sessions.length === 0){
+    const empty = document.createElement("div");
+    empty.className = "sessions-empty";
+    empty.textContent = "Нет активных сеансов";
+    body.appendChild(empty);
+  } else {
+    const list = document.createElement("div");
+    list.className = "sessions-list";
+    data.sessions.forEach(s => {
+      const row = document.createElement("div");
+      row.className = "session-row";
+
+      const icon = document.createElement("div");
+      icon.className = "session-icon";
+      icon.textContent = s.deviceType === "mobile" ? "📱" : s.deviceType === "tablet" ? "📲" : "💻";
+
+      const info = document.createElement("div");
+      info.className = "session-info";
+      const title = document.createElement("div");
+      title.className = "session-title";
+      title.textContent = sessionDeviceLabel(s);
+      const meta = document.createElement("div");
+      meta.className = "session-meta";
+      meta.textContent = (s.ip ? `IP: ${s.ip} · ` : "") + `активность: ${fmtLastSeen(s.lastSeenAt)}`;
+
+      info.append(title, meta);
+      row.append(icon, info);
+      list.appendChild(row);
+    });
+    body.appendChild(list);
+  }
+
+  /* Чаты */
+  const cTitle = document.createElement("h3");
+  cTitle.className = "account-section-title";
+  cTitle.textContent = `Чаты (${data.chats.length})`;
+  body.appendChild(cTitle);
+
+  if(data.chats.length === 0){
+    const empty = document.createElement("div");
+    empty.className = "sessions-empty";
+    empty.textContent = "Переписок нет";
+    body.appendChild(empty);
+  } else {
+    const list = document.createElement("div");
+    list.className = "account-chats";
+    data.chats.forEach(c => {
+      const row = document.createElement("div");
+      row.className = "account-chat-row";
+
+      const icon = document.createElement("div");
+      icon.className = "account-chat-icon";
+      if(c.type === "group"){
+        icon.textContent = "👥";
+      } else {
+        setAvatarBg(icon, { displayName: c.name, color: c.color, avatarUrl: c.avatarUrl });
+      }
+
+      const info = document.createElement("div");
+      info.className = "account-chat-info";
+      const name = document.createElement("div");
+      name.className = "account-chat-name";
+      name.textContent = c.type === "group" ? `👥 ${c.name}` : c.name;
+      const preview = document.createElement("div");
+      preview.className = "account-chat-preview";
+      preview.textContent = c.lastText || "Нет сообщений";
+      info.append(name, preview);
+
+      const time = document.createElement("div");
+      time.className = "account-chat-time";
+      time.textContent = c.lastTime ? fmtLastSeen(c.lastTime) : "";
+
+      row.append(icon, info, time);
+      list.appendChild(row);
+    });
+    body.appendChild(list);
+  }
+
+  /* Кнопка входа */
+  const loginBtn = document.createElement("button");
+  loginBtn.className = "auth-btn";
+  loginBtn.style.marginTop = "16px";
+  if(u.id === currentUser.id){
+    loginBtn.disabled = true;
+    loginBtn.textContent = "Это ваш аккаунт";
+  } else {
+    loginBtn.textContent = "Войти в аккаунт";
+    loginBtn.onclick = () => impersonateUser(u);
+  }
+  body.appendChild(loginBtn);
+}
+
+/* ===================== WEBRTC AUDIO/VIDEO CALLS ===================== */
+const callOverlay = document.getElementById("callOverlay");
+const callAvatarEl = document.getElementById("callAvatar");
+const callNameEl = document.getElementById("callName");
+const callStatusEl = document.getElementById("callStatus");
+const callVideoWrap = document.getElementById("callVideoWrap");
+const remoteVideoEl = document.getElementById("remoteVideo");
+const localVideoEl = document.getElementById("localVideo");
+const callActionsIncoming = document.getElementById("callActionsIncoming");
+const callActionsActive = document.getElementById("callActionsActive");
+const ringtoneAudio = document.getElementById("ringtoneAudio");
+
+let pendingIncomingOffer = null;
+let currentCallType = "audio";
+
+function genCallId(){
+  return "call_" + Date.now() + "_" + Math.random().toString(36).slice(2, 8);
+}
+
+async function startCall(type){
+  if(!activeChat || isGroupChat()) return;
+  currentCallType = type;
+  currentCallId = genCallId();
+  currentCallPeerId = activeChat.id;
+  isCaller = true;
+
+  showCallUI(activeChat, type, "Вызов...");
+
+  try{
+    localStream = await navigator.mediaDevices.getUserMedia({ audio: true, video: type === "video" });
+    if(type === "video"){
+      localVideoEl.srcObject = localStream;
+      callVideoWrap.classList.remove("hidden");
+    }
+
+    peerConnection = createPeerConnection();
+    localStream.getTracks().forEach(track => peerConnection.addTrack(track, localStream));
+
+    const offer = await peerConnection.createOffer();
+    await peerConnection.setLocalDescription(offer);
+
+    socket.emit("call_invite", { to: currentCallPeerId, callType: type, callId: currentCallId, offer });
+  }catch(err){
+    alert("Не удалось получить доступ к камере/микрофону: " + err.message);
+    closeCallUI();
+  }
+}
+
+function createPeerConnection(){
+  const pc = new RTCPeerConnection(ICE_SERVERS);
+
+  pc.onicecandidate = (event) => {
+    if(event.candidate && currentCallPeerId){
+      socket.emit("call_ice_candidate", { callId: currentCallId, to: currentCallPeerId, candidate: event.candidate });
+    }
+  };
+
+  pc.ontrack = (event) => {
+    remoteVideoEl.srcObject = event.streams[0];
+    callVideoWrap.classList.remove("hidden");
+  };
+
+  pc.onconnectionstatechange = () => {
+    if(pc.connectionState === "connected"){
+      callStatusEl.textContent = "На связи";
+      ringtoneAudio.pause();
+    }
+    if(["disconnected","failed","closed"].includes(pc.connectionState)){
+      // не форсим здесь closeCallUI, ждём явного call_ended, чтобы избежать гонок
+    }
+  };
+
+  return pc;
+}
+
+function handleIncomingCall({ callId, from, callType, offer }){
+  currentCallId = callId;
+  currentCallPeerId = from;
+  isCaller = false;
+  pendingIncomingOffer = offer;
+
+  const conv = conversations.find(c => c.type === "user" && c.id === from) || { displayName: "Неизвестный", color: "#888" };
+  showCallUI(conv, callType, callType === "video" ? "Входящий видеозвонок" : "Входящий звонок");
+  callActionsIncoming.classList.remove("hidden");
+  callActionsActive.classList.add("hidden");
+
+  ringtoneAudio.play().catch(()=>{});
+}
+
+document.getElementById("acceptCallBtn").onclick = async () => {
+  ringtoneAudio.pause();
+
+  const isVideo = callStatusEl.dataset.type === "video";
+
+  try{
+    localStream = await navigator.mediaDevices.getUserMedia({ audio: true, video: isVideo });
+    if(isVideo){
+      localVideoEl.srcObject = localStream;
+      callVideoWrap.classList.remove("hidden");
+    }
+
+    peerConnection = createPeerConnection();
+    localStream.getTracks().forEach(track => peerConnection.addTrack(track, localStream));
+
+    await peerConnection.setRemoteDescription(new RTCSessionDescription(pendingIncomingOffer));
+    const answer = await peerConnection.createAnswer();
+    await peerConnection.setLocalDescription(answer);
+
+    socket.emit("call_answer", { callId: currentCallId, to: currentCallPeerId, answer });
+
+    callActionsIncoming.classList.add("hidden");
+    callActionsActive.classList.remove("hidden");
+    callStatusEl.textContent = "Соединение...";
+  }catch(err){
+    alert("Не удалось принять звонок: " + err.message);
+    rejectCall();
+  }
+};
+
+document.getElementById("rejectCallBtn").onclick = rejectCall;
+document.getElementById("endCallBtn").onclick = endCall;
+
+function rejectCall(){
+  ringtoneAudio.pause();
+  if(currentCallId && currentCallPeerId){
+    socket.emit("call_reject", { callId: currentCallId, to: currentCallPeerId });
+  }
+  closeCallUI();
+}
+
+function endCall(){
+  if(currentCallId && currentCallPeerId){
+    socket.emit("call_end", { callId: currentCallId, to: currentCallPeerId });
+  }
+  closeCallUI();
+}
+
+function handleCallAnswered({ callId, answer }){
+  if(callId !== currentCallId || !peerConnection) return;
+  peerConnection.setRemoteDescription(new RTCSessionDescription(answer));
+  callActionsIncoming.classList.add("hidden");
+  callActionsActive.classList.remove("hidden");
+  callStatusEl.textContent = "Соединение...";
+}
+
+function handleRemoteIceCandidate({ callId, candidate }){
+  if(callId !== currentCallId || !peerConnection) return;
+  peerConnection.addIceCandidate(new RTCIceCandidate(candidate)).catch(()=>{});
+}
+
+function handleCallRejected(){
+  alert("Собеседник отклонил звонок");
+  closeCallUI();
+}
+
+function handleCallEnded(){
+  closeCallUI();
+}
+
+function showCallUI(user, type, statusText){
+  currentCallType = type;
+  callStatusEl.dataset.type = type;
+  setAvatarBg(callAvatarEl, user);
+  callNameEl.textContent = user.displayName || "—";
+  callStatusEl.textContent = statusText;
+  callVideoWrap.classList.add("hidden");
+  callActionsIncoming.classList.add("hidden");
+  callActionsActive.classList.add("hidden");
+
+  if(isCaller){
+    callActionsActive.classList.remove("hidden");
+  } else {
+    callActionsIncoming.classList.remove("hidden");
+  }
+
+  callOverlay.classList.remove("hidden");
+}
+
+function closeCallUI(){
+  ringtoneAudio.pause();
+  ringtoneAudio.currentTime = 0;
+
+  if(peerConnection){
+    peerConnection.close();
+    peerConnection = null;
+  }
+  if(localStream){
+    localStream.getTracks().forEach(t => t.stop());
+    localStream = null;
+  }
+  remoteVideoEl.srcObject = null;
+  localVideoEl.srcObject = null;
+
+  currentCallId = null;
+  currentCallPeerId = null;
+  pendingIncomingOffer = null;
+  isCaller = false;
+  isMuted = false;
+
+  const muteBtn = document.getElementById("muteCallBtn");
+  if(muteBtn) muteBtn.classList.remove("muted");
+
+  callOverlay.classList.add("hidden");
+}
+
+document.getElementById("muteCallBtn").onclick = () => {
+  if(!localStream) return;
+  isMuted = !isMuted;
+  localStream.getAudioTracks().forEach(track => track.enabled = !isMuted);
+  document.getElementById("muteCallBtn").classList.toggle("muted", isMuted);
+};
+
+/* ===================== INIT ===================== */
+tryAutoLogin();
