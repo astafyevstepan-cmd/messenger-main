@@ -98,7 +98,8 @@ CREATE TABLE IF NOT EXISTS sessions (
   user_agent TEXT,
   created_at INTEGER NOT NULL,
   last_seen_at INTEGER NOT NULL,
-  revoked INTEGER DEFAULT 0
+  revoked INTEGER DEFAULT 0,
+  impersonated_by INTEGER
 );
 
 CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
@@ -132,6 +133,8 @@ addColumnIfMissing("messages", "deleted_for_receiver", "INTEGER DEFAULT 0");
 addColumnIfMissing("messages", "edited", "INTEGER DEFAULT 0");
 addColumnIfMissing("messages", "reply_to", "INTEGER");
 addColumnIfMissing("messages", "group_id", "INTEGER");
+
+addColumnIfMissing("sessions", "impersonated_by", "INTEGER");
 
 db.exec("CREATE INDEX IF NOT EXISTS idx_messages_group ON messages(group_id, created_at)");
 

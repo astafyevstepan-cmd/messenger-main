@@ -24,15 +24,268 @@ let currentCallId = null;
 let currentCallPeerId = null;
 let isCaller = false;
 let isMuted = false;
+let pendingIceCandidates = [];
+let remoteDescriptionSet = false;
+let callCloseTimer = null;
+let connectedSoundPlayed = false;
 
 const ICE_SERVERS = {
   iceServers: [
     { urls: "stun:stun.l.google.com:19302" },
     { urls: "stun:stun1.l.google.com:19302" },
+    { urls: "stun:stun.cloudflare.com:3478" },
+    // Публичный TURN помогает, когда собеседники за разными NAT/мобильным интернетом
+    {
+      urls: [
+        "turn:openrelay.metered.ca:80",
+        "turn:openrelay.metered.ca:443",
+        "turn:openrelay.metered.ca:443?transport=tcp",
+      ],
+      username: "openrelayproject",
+      credential: "openrelayproject",
+    },
   ],
+  iceCandidatePoolSize: 4,
 };
 
 const API = "";
+
+/* ===================== SOUNDS & DESKTOP NOTIFICATIONS ===================== */
+const SOUND_PREF_KEY = "messengerSoundEnabled";
+const NOTIFY_PREF_KEY = "messengerNotificationsEnabled";
+
+let audioCtx = null;
+let ringTimer = null;
+let ringKind = null;
+let callNotification = null;
+
+function soundEnabled(){
+  return localStorage.getItem(SOUND_PREF_KEY) !== "0";
+}
+
+function notificationsSupported(){
+  return typeof window !== "undefined" && "Notification" in window;
+}
+
+function notificationsEnabled(){
+  return notificationsSupported() &&
+    Notification.permission === "granted" &&
+    localStorage.getItem(NOTIFY_PREF_KEY) === "1";
+}
+
+function getAudioCtx(){
+  if(!audioCtx){
+    const Ctx = window.AudioContext || window.webkitAudioContext;
+    if(!Ctx) return null;
+    try{ audioCtx = new Ctx(); }catch(e){ return null; }
+  }
+  if(audioCtx.state === "suspended"){
+    audioCtx.resume().catch(()=>{});
+  }
+  return audioCtx;
+}
+
+function unlockAudio(){
+  const ctx = getAudioCtx();
+  if(ctx && ctx.state === "suspended") ctx.resume().catch(()=>{});
+}
+window.addEventListener("pointerdown", unlockAudio, { passive: true });
+window.addEventListener("keydown", unlockAudio);
+
+/* Короткий синтезированный тон — не требует внешних аудиофайлов */
+function playTone(freq, duration, opts = {}){
+  if(!soundEnabled()) return;
+  const ctx = getAudioCtx();
+  if(!ctx) return;
+
+  const { type = "sine", volume = 0.07, delay = 0, slideTo = null } = opts;
+  const start = ctx.currentTime + delay;
+  const osc = ctx.createOscillator();
+  const gain = ctx.createGain();
+
+  osc.type = type;
+  osc.frequency.setValueAtTime(Math.max(1, freq), start);
+  if(slideTo) osc.frequency.exponentialRampToValueAtTime(Math.max(1, slideTo), start + duration);
+
+  gain.gain.setValueAtTime(0.0001, start);
+  gain.gain.exponentialRampToValueAtTime(Math.max(0.0002, volume), start + 0.012);
+  gain.gain.exponentialRampToValueAtTime(0.0001, start + duration);
+
+  osc.connect(gain);
+  gain.connect(ctx.destination);
+  osc.start(start);
+  osc.stop(start + duration + 0.03);
+}
+
+function playMessageSound(){
+  playTone(784, 0.11, { volume: 0.06 });
+  playTone(1174.66, 0.16, { volume: 0.045, delay: 0.075 });
+}
+
+function playMessageSentSound(){
+  playTone(620, 0.05, { volume: 0.02, type: "triangle" });
+}
+
+function playNotificationSound(){
+  playTone(987.77, 0.09, { volume: 0.05 });
+  playTone(1318.51, 0.14, { volume: 0.04, delay: 0.08 });
+}
+
+function playCallConnectedSound(){
+  playTone(659.25, 0.1, { volume: 0.055 });
+  playTone(987.77, 0.18, { volume: 0.05, delay: 0.1 });
+}
+
+function playCallEndedSound(){
+  playTone(523.25, 0.12, { volume: 0.05 });
+  playTone(392, 0.22, { volume: 0.045, delay: 0.1, slideTo: 261.63 });
+}
+
+function playCallFailedSound(){
+  playTone(392, 0.16, { volume: 0.05, type: "square" });
+  playTone(311.13, 0.22, { volume: 0.045, type: "square", delay: 0.16 });
+}
+
+function startRingtone(kind){
+  stopRingtone();
+  if(!soundEnabled()) return;
+  ringKind = kind;
+
+  const ring = () => {
+    if(!soundEnabled()) return;
+    if(kind === "incoming"){
+      playTone(740, 0.26, { volume: 0.075, type: "triangle" });
+      playTone(880, 0.26, { volume: 0.06, type: "triangle", delay: 0.3 });
+      playTone(740, 0.26, { volume: 0.075, type: "triangle", delay: 0.6 });
+    } else {
+      playTone(425, 0.8, { volume: 0.04 });
+    }
+  };
+
+  ring();
+  ringTimer = setInterval(ring, kind === "incoming" ? 2400 : 3200);
+}
+
+function stopRingtone(){
+  if(ringTimer){
+    clearInterval(ringTimer);
+    ringTimer = null;
+  }
+  ringKind = null;
+}
+
+async function requestNotificationPermission(){
+  if(!notificationsSupported()) return "unsupported";
+  if(Notification.permission === "granted") return "granted";
+  if(Notification.permission === "denied") return "denied";
+  try{
+    return await Notification.requestPermission();
+  }catch(e){
+    return "unsupported";
+  }
+}
+
+function showDesktopNotification({ title, body, icon, tag, onclick } = {}){
+  if(!notificationsEnabled()) return null;
+  try{
+    const n = new Notification(title || "Messenger", {
+      body: body || "",
+      icon: icon || "/icon.svg",
+      tag,
+      silent: true,
+      renotify: !!tag,
+    });
+    n.onclick = () => {
+      try{ window.focus(); }catch(e){}
+      try{ if(onclick) onclick(); }catch(e){}
+      try{ n.close(); }catch(e){}
+    };
+    setTimeout(() => { try{ n.close(); }catch(e){} }, 15000);
+    return n;
+  }catch(e){
+    return null;
+  }
+}
+
+function messagePreviewText(m){
+  if(!m) return "";
+  if(m.deleted || m.deletedForEveryone) return "Сообщение удалено";
+  if(m.type === "image") return "Фото" + (m.text ? " · " + m.text : "");
+  if(m.type === "video") return "Видео" + (m.text ? " · " + m.text : "");
+  if(m.type === "audio") return "Аудио" + (m.text ? " · " + m.text : "");
+  if(m.type && m.type !== "text") return "Файл" + (m.text ? " · " + m.text : "");
+  return String(m.text || "").slice(0, 160);
+}
+
+function notifyNewMessage(msg){
+  if(!notificationsEnabled()) return;
+  const key = msg.groupId ? chatKey("group", msg.groupId) : chatKey("user", msg.from);
+  const conv = conversations.find(c => c.key === key);
+  const isGroup = !!msg.groupId;
+  const groupName = isGroup ? ((conv && conv.displayName) || "Групповой чат") : "";
+  const senderName = msg.fromName || (conv && conv.displayName) || "Новое сообщение";
+  const title = isGroup ? groupName : senderName;
+  const body = (isGroup && msg.fromName ? msg.fromName + ": " : "") + messagePreviewText(msg);
+  const icon = (conv && conv.avatarUrl) || msg.fromAvatar || "/icon.svg";
+
+  showDesktopNotification({
+    title,
+    body,
+    icon,
+    tag: "chat:" + key,
+    onclick: () => openChatByKey(key),
+  });
+}
+
+async function openChatByKey(key){
+  let conv = conversations.find(c => c.key === key);
+  if(!conv){
+    await loadConversations();
+    conv = conversations.find(c => c.key === key);
+  }
+  if(conv) openChat(conv);
+}
+
+function updateTitleUnread(){
+  if(!currentUser){
+    document.title = "Messenger";
+    return;
+  }
+  const total = conversations.reduce((sum, c) => sum + (Number(c.unread) || 0), 0);
+  document.title = total > 0 ? `(${total}) Messenger` : "Messenger";
+}
+
+/* ===================== ICONS ===================== */
+const ICONS = {
+  arrowLeft: `<path d="M19 12H5M12 19l-7-7 7-7"/>`,
+  users: `<path d="M17 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9.5" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75"/>`,
+  info: `<circle cx="12" cy="12" r="9"/><path d="M12 16v-4.5M12 8h.01"/>`,
+  phone: `<path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6A19.79 19.79 0 0 1 2.08 4.18 2 2 0 0 1 4.06 2h3a2 2 0 0 1 2 1.72c.13.96.36 1.9.7 2.81a2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45c.91.34 1.85.57 2.81.7A2 2 0 0 1 22 16.92z"/>`,
+  video: `<path d="M23 7l-7 5 7 5V7z"/><rect x="1" y="5" width="15" height="14" rx="2"/>`,
+  paperclip: `<path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/>`,
+  send: `<path d="M22 2L11 13"/><path d="M22 2l-7 20-4-9-9-4 20-7z"/>`,
+  reply: `<path d="M9 17l-5-5 5-5"/><path d="M20 18v-2a4 4 0 0 0-4-4H4"/>`,
+  edit: `<path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.12 2.12 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/>`,
+  trash: `<path d="M3 6h18M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6M10 11v6M14 11v6M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"/>`,
+  x: `<path d="M18 6L6 18M6 6l12 12"/>`,
+  check: `<path d="M20 6L9 17l-5-5"/>`,
+  eye: `<path d="M1.5 12S5.5 4.5 12 4.5 22.5 12 22.5 12 18.5 19.5 12 19.5 1.5 12 1.5 12z"/><circle cx="12" cy="12" r="3"/>`,
+  eyeOff: `<path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"/><path d="M1 1l22 22"/>`,
+  mic: `<path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2M12 19v4M8 23h8"/>`,
+  micOff: `<path d="M1 1l22 22"/><path d="M9 9v3a3 3 0 0 0 5.12 2.12M15 9.34V4a3 3 0 0 0-5.94-.6"/><path d="M17 16.95A7 7 0 0 1 5 12v-2M19 10v2a7 7 0 0 1-.11 1.23M12 19v4M8 23h8"/>`,
+  monitor: `<rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/>`,
+  smartphone: `<rect x="5" y="2" width="14" height="20" rx="2"/><path d="M12 18h.01"/>`,
+  tablet: `<rect x="4" y="2" width="16" height="20" rx="2"/><path d="M12 18h.01"/>`,
+  message: `<path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>`,
+  file: `<path d="M13 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><path d="M13 2v7h7"/>`,
+  ban: `<circle cx="12" cy="12" r="9"/><path d="M5.6 5.6l12.8 12.8"/>`,
+};
+
+function icon(name, cls){
+  const body = ICONS[name];
+  if(!body) return "";
+  return `<svg class="ic${cls ? " " + cls : ""}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${body}</svg>`;
+}
 
 /* ===================== HELPERS ===================== */
 function initials(name){
@@ -179,7 +432,7 @@ document.querySelectorAll(".password-toggle").forEach(btn => {
     if(!input) return;
     const show = input.type === "password";
     input.type = show ? "text" : "password";
-    btn.textContent = show ? "🙈" : "👁️";
+    btn.innerHTML = show ? icon("eyeOff") : icon("eye");
     btn.classList.toggle("revealed", show);
     btn.setAttribute("aria-label", show ? "Скрыть пароль" : "Показать пароль");
     btn.setAttribute("aria-pressed", show ? "true" : "false");
@@ -192,7 +445,7 @@ document.querySelectorAll(".password-toggle").forEach(btn => {
       const input = document.getElementById(btn.dataset.togglePassword);
       if(!input) return;
       input.type = "password";
-      btn.textContent = "👁️";
+      btn.innerHTML = icon("eye");
       btn.classList.remove("revealed");
       btn.setAttribute("aria-label", "Показать пароль");
       btn.setAttribute("aria-pressed", "false");
@@ -288,7 +541,11 @@ function connectSocket(){
     resetToAuthScreen("Сеанс завершён на другом устройстве. Войдите снова.");
   });
 
-  socket.on("new_message", msg => {
+  socket.on("account_deleted", () => {
+    resetToAuthScreen("Аккаунт удалён администратором.");
+  });
+
+  socket.on("new_message", async msg => {
     const key = msg.groupId
       ? chatKey("group", msg.groupId)
       : chatKey("user", msg.from === currentUser.id ? msg.to : msg.from);
@@ -297,12 +554,22 @@ function connectSocket(){
       messagesCache[key].push(msg);
     }
 
+    const isIncoming = msg.from !== currentUser.id;
+
     if(activeChatKey === key){
       renderMessages(key);
-      // Чат открыт — сразу отмечаем групповое сообщение прочитанным
-      if(msg.groupId) socket.emit("mark_group_read", { groupId: msg.groupId });
+      // Чат открыт и виден — сразу отмечаем прочитанным
+      if(isIncoming && !document.hidden){
+        if(msg.groupId) socket.emit("mark_group_read", { groupId: msg.groupId });
+        else socket.emit("mark_read", { from: msg.from });
+      }
     }
     loadConversations();
+
+    if(isIncoming){
+      playMessageSound();
+      if(document.hidden || activeChatKey !== key) notifyNewMessage(msg);
+    }
   });
 
   socket.on("message_edited", ({id, text}) => {
@@ -449,7 +716,7 @@ function closeChatView(){
   if(addModal) addModal.classList.add("hidden");
   chatWindowEl.innerHTML = `
     <div class="empty-state">
-      <div class="icon">💬</div>
+      <div class="icon">${icon("message")}</div>
       <div>Выберите чат или создайте группу, чтобы начать общение</div>
     </div>`;
 }
@@ -472,7 +739,7 @@ function renderChatList(){
   searchMode = false;
   chatListEl.innerHTML = "";
   if(conversations.length === 0){
-    chatListEl.innerHTML = `<div class="search-result-hint">У вас пока нет чатов. Найдите пользователя через поиск выше или создайте группу 👆</div>`;
+    chatListEl.innerHTML = `<div class="chat-list-empty">У вас пока нет чатов. Найдите пользователя через поиск выше или создайте группу</div>`;
     return;
   }
   conversations.forEach(c=>{
@@ -488,12 +755,19 @@ function renderChatList(){
       dot.className = "status-dot";
       avatarDiv.appendChild(dot);
     }
+    if(c.type === "group"){
+      const badge = document.createElement("span");
+      badge.className = "group-badge";
+      badge.innerHTML = icon("users");
+      badge.title = "Группа";
+      avatarDiv.appendChild(badge);
+    }
 
     const infoDiv = document.createElement("div");
     infoDiv.className = "chat-info";
     infoDiv.innerHTML = `
       <div class="row1">
-        <span class="name">${c.type === "group" ? '<span class="group-icon">👥</span>' : ""}${escapeHtml(c.displayName)}</span>
+        <span class="name">${escapeHtml(c.displayName)}</span>
         <span class="time">${c.lastTime ? fmtTime(c.lastTime) : ""}</span>
       </div>
       <div class="row2">
@@ -564,17 +838,17 @@ async function openChat(conv){
 
   chatWindowEl.innerHTML = `
     <div class="chat-header">
-      <button class="back-btn" id="backBtn">←</button>
+      <button class="back-btn" id="backBtn" aria-label="Назад">${icon("arrowLeft")}</button>
       <div class="avatar" style="width:40px;height:40px;font-size:15px;" id="headerAvatar"></div>
-      <div>
+      <div class="header-info">
         <div class="name">${escapeHtml(conv.displayName || "")}</div>
         <div class="status" id="headerStatus">${isGroup ? "Группа" : "..."}</div>
       </div>
       <div class="header-actions">
         ${isGroup
-          ? `<button class="icon-btn" id="groupInfoBtn" title="Информация о группе">ℹ️</button>`
-          : `<button class="icon-btn" id="audioCallBtn" title="Аудиозвонок">📞</button>
-             <button class="icon-btn" id="videoCallBtn" title="Видеозвонок">🎥</button>`}
+          ? `<button class="icon-btn" id="groupInfoBtn" title="Информация о группе" aria-label="Информация о группе">${icon("info")}</button>`
+          : `<button class="icon-btn" id="audioCallBtn" title="Аудиозвонок" aria-label="Аудиозвонок">${icon("phone")}</button>
+             <button class="icon-btn" id="videoCallBtn" title="Видеозвонок" aria-label="Видеозвонок">${icon("video")}</button>`}
       </div>
     </div>
     <div class="messages" id="messages"></div>
@@ -586,15 +860,15 @@ async function openChat(conv){
         <span class="reply-bar-name" id="replyBarName"></span>
         <span class="reply-bar-text" id="replyBarText"></span>
       </div>
-      <button class="cancel-reply" id="cancelReplyBtn" title="Отменить ответ">✕</button>
+      <button class="cancel-reply" id="cancelReplyBtn" title="Отменить ответ" aria-label="Отменить ответ">${icon("x")}</button>
     </div>
     <div class="input-area">
       <label class="attach-btn" title="Прикрепить файл (любой формат)">
-        📎
+        ${icon("paperclip")}
         <input type="file" id="attachFileInput" hidden>
       </label>
       <input type="text" id="msgInput" placeholder="Написать сообщение...">
-      <button class="send-btn" id="sendBtn">➤</button>
+      <button class="send-btn" id="sendBtn" title="Отправить" aria-label="Отправить">${icon("send")}</button>
     </div>
   `;
 
@@ -688,7 +962,7 @@ function renderMediaContent(m){
   if(m.type === "audio"){
     return `<audio class="msg-audio" src="${m.mediaUrl}" controls></audio>`;
   }
-  return `<a class="msg-file" href="${m.mediaUrl}" target="_blank">📎 ${escapeHtml(m.mediaName || "Файл")}</a>`;
+  return `<a class="msg-file" href="${m.mediaUrl}" target="_blank">${icon("file")}<span>${escapeHtml(m.mediaName || "Файл")}</span></a>`;
 }
 
 function findMessageById(id){
@@ -715,8 +989,8 @@ function replyAuthorName(replyTo){
 function replyPreviewText(m){
   if(m.deleted) return "Сообщение удалено";
   if(m.type && m.type !== "text"){
-    const labels = { image: "📷 Фото", video: "🎥 Видео", audio: "🎵 Аудио" };
-    const label = labels[m.type] || "📎 Файл";
+    const labels = { image: "Фото", video: "Видео", audio: "Аудио" };
+    const label = labels[m.type] || "Файл";
     return m.text ? label + " " + m.text : label;
   }
   return m.text || "";
@@ -743,7 +1017,7 @@ function renderMessages(key){
 
     let inner = "";
     if(m.deleted){
-      inner = `🚫 Сообщение удалено`;
+      inner = `<span class="deleted-note">${icon("ban")}<span>Сообщение удалено</span></span>`;
     } else {
       if(isGroup && !isOut){
         const prev = msgs[i-1];
@@ -758,10 +1032,10 @@ function renderMessages(key){
 
     const actions = (!m.deleted) ? `
       <div class="msg-actions">
-        <button class="msg-action-btn" onclick="startReply(${m.id})" title="Ответить">↩️</button>
-        ${isOut && m.type === "text" ? `<button class="msg-action-btn" onclick="editMessage(${m.id})" title="Редактировать">✏️</button>` : ""}
-        <button class="msg-action-btn" onclick="deleteMessage(${m.id}, false)" title="Удалить у себя">🗑️</button>
-        ${isOut ? `<button class="msg-action-btn" onclick="deleteMessage(${m.id}, true)" title="Удалить у всех">❌</button>` : ""}
+        <button class="msg-action-btn" onclick="startReply(${m.id})" title="Ответить" aria-label="Ответить">${icon("reply")}</button>
+        ${isOut && m.type === "text" ? `<button class="msg-action-btn" onclick="editMessage(${m.id})" title="Редактировать" aria-label="Редактировать">${icon("edit")}</button>` : ""}
+        <button class="msg-action-btn" onclick="deleteMessage(${m.id}, false)" title="Удалить у себя" aria-label="Удалить у себя">${icon("trash")}</button>
+        ${isOut ? `<button class="msg-action-btn danger" onclick="deleteMessage(${m.id}, true)" title="Удалить у всех" aria-label="Удалить у всех">${icon("trash")}</button>` : ""}
       </div>
     ` : "";
 
@@ -830,9 +1104,9 @@ function handleAttachFile(e){
 
   if(type === "image"){
     const url = URL.createObjectURL(file);
-    previewEl.innerHTML = `<img src="${url}"> <span>${escapeHtml(file.name)}</span> <button class="cancel-attach" onclick="cancelAttachment()">✕</button>`;
+    previewEl.innerHTML = `<img src="${url}"> <span>${escapeHtml(file.name)}</span> <button class="cancel-attach" onclick="cancelAttachment()" aria-label="Убрать вложение">${icon("x")}</button>`;
   } else {
-    previewEl.innerHTML = `<span>📎 ${escapeHtml(file.name)}</span> <button class="cancel-attach" onclick="cancelAttachment()">✕</button>`;
+    previewEl.innerHTML = `<span class="attach-name">${icon("file")} ${escapeHtml(file.name)}</span> <button class="cancel-attach" onclick="cancelAttachment()" aria-label="Убрать вложение">${icon("x")}</button>`;
   }
 }
 
@@ -889,7 +1163,7 @@ async function sendMessage(){
       alert("Ошибка загрузки файла: " + err.message);
     }finally{
       sendBtn.disabled = false;
-      sendBtn.textContent = "➤";
+      sendBtn.innerHTML = icon("send");
     }
     return;
   }
@@ -999,7 +1273,7 @@ function renderUserPicker(container, users, selected, filter, onChange){
 
     const check = document.createElement("div");
     check.className = "picker-check";
-    check.textContent = selected.has(u.id) ? "✓" : "";
+    check.innerHTML = selected.has(u.id) ? icon("check") : "";
     row.appendChild(check);
 
     row.onclick = () => {
@@ -1162,7 +1436,8 @@ function renderGroupInfo(){
       const rm = document.createElement("button");
       rm.className = "remove-member";
       rm.title = "Удалить из группы";
-      rm.textContent = "✕";
+      rm.textContent = "";
+      rm.innerHTML = icon("x");
       rm.onclick = () => removeGroupMember(m.id, m.displayName);
       row.appendChild(rm);
     }
@@ -1506,9 +1781,9 @@ function renderSessions(){
     const row = document.createElement("div");
     row.className = "session-row" + (s.current ? " current" : "");
 
-    const icon = document.createElement("div");
-    icon.className = "session-icon";
-    icon.textContent = s.deviceType === "mobile" ? "📱" : s.deviceType === "tablet" ? "📲" : "💻";
+    const deviceIcon = document.createElement("div");
+    deviceIcon.className = "session-icon";
+    deviceIcon.innerHTML = icon(s.deviceType === "mobile" ? "smartphone" : s.deviceType === "tablet" ? "tablet" : "monitor");
 
     const info = document.createElement("div");
     info.className = "session-info";
@@ -1531,7 +1806,7 @@ function renderSessions(){
     meta.textContent = (s.ip ? `IP: ${s.ip} · ` : "") + `активность: ${fmtLastSeen(s.lastSeenAt)}`;
 
     info.append(title, meta);
-    row.append(icon, info);
+    row.append(deviceIcon, info);
 
     if(!s.current){
       const kill = document.createElement("button");
@@ -1802,9 +2077,9 @@ function renderAdminUser(data){
       const row = document.createElement("div");
       row.className = "session-row";
 
-      const icon = document.createElement("div");
-      icon.className = "session-icon";
-      icon.textContent = s.deviceType === "mobile" ? "📱" : s.deviceType === "tablet" ? "📲" : "💻";
+      const deviceIcon = document.createElement("div");
+      deviceIcon.className = "session-icon";
+      deviceIcon.innerHTML = icon(s.deviceType === "mobile" ? "smartphone" : s.deviceType === "tablet" ? "tablet" : "monitor");
 
       const info = document.createElement("div");
       info.className = "session-info";
@@ -1816,7 +2091,7 @@ function renderAdminUser(data){
       meta.textContent = (s.ip ? `IP: ${s.ip} · ` : "") + `активность: ${fmtLastSeen(s.lastSeenAt)}`;
 
       info.append(title, meta);
-      row.append(icon, info);
+      row.append(deviceIcon, info);
       list.appendChild(row);
     });
     body.appendChild(list);
@@ -1840,19 +2115,21 @@ function renderAdminUser(data){
       const row = document.createElement("div");
       row.className = "account-chat-row";
 
-      const icon = document.createElement("div");
-      icon.className = "account-chat-icon";
+      const chatIcon = document.createElement("div");
+      chatIcon.className = "account-chat-icon";
       if(c.type === "group"){
-        icon.textContent = "👥";
+        chatIcon.innerHTML = icon("users");
       } else {
-        setAvatarBg(icon, { displayName: c.name, color: c.color, avatarUrl: c.avatarUrl });
+        setAvatarBg(chatIcon, { displayName: c.name, color: c.color, avatarUrl: c.avatarUrl });
       }
 
       const info = document.createElement("div");
       info.className = "account-chat-info";
       const name = document.createElement("div");
       name.className = "account-chat-name";
-      name.textContent = c.type === "group" ? `👥 ${c.name}` : c.name;
+      name.innerHTML = c.type === "group"
+        ? `<span class="chat-kind">${icon("users")}</span>${escapeHtml(c.name)}`
+        : escapeHtml(c.name);
       const preview = document.createElement("div");
       preview.className = "account-chat-preview";
       preview.textContent = c.lastText || "Нет сообщений";
@@ -1862,7 +2139,7 @@ function renderAdminUser(data){
       time.className = "account-chat-time";
       time.textContent = c.lastTime ? fmtLastSeen(c.lastTime) : "";
 
-      row.append(icon, info, time);
+      row.append(chatIcon, info, time);
       list.appendChild(row);
     });
     body.appendChild(list);
@@ -1880,6 +2157,42 @@ function renderAdminUser(data){
     loginBtn.onclick = () => impersonateUser(u);
   }
   body.appendChild(loginBtn);
+
+  /* Опасная зона: удаление аккаунта администратором */
+  if(u.id !== currentUser.id){
+    const danger = document.createElement("div");
+    danger.className = "account-danger";
+
+    const dTitle = document.createElement("h3");
+    dTitle.className = "account-section-title danger-title";
+    dTitle.textContent = "Опасная зона";
+
+    const dHint = document.createElement("p");
+    dHint.className = "hint";
+    dHint.textContent = "Аккаунт, переписка, созданные группы и загруженные файлы будут удалены безвозвратно.";
+
+    const delBtn = document.createElement("button");
+    delBtn.className = "danger-btn";
+    delBtn.textContent = "Удалить аккаунт";
+    delBtn.onclick = () => deleteUserAsAdmin(u);
+
+    danger.append(dTitle, dHint, delBtn);
+    body.appendChild(danger);
+  }
+}
+
+async function deleteUserAsAdmin(u){
+  if(!u || u.id === currentUser.id) return;
+  if(!confirm(`Удалить аккаунт «${u.displayName}» (@${u.username})?`)) return;
+  if(!confirm("Все сообщения, группы и файлы этого пользователя будут удалены безвозвратно. Продолжить?")) return;
+
+  try{
+    await apiFetch(`/api/admin/users/${encodeURIComponent(u.id)}`, { method: "DELETE" });
+    adminUserModal.classList.add("hidden");
+    await openAdminPanel();
+  }catch(err){
+    alert("Не удалось удалить аккаунт: " + err.message);
+  }
 }
 
 /* ===================== WEBRTC AUDIO/VIDEO CALLS ===================== */
@@ -2082,7 +2395,11 @@ function closeCallUI(){
   isMuted = false;
 
   const muteBtn = document.getElementById("muteCallBtn");
-  if(muteBtn) muteBtn.classList.remove("muted");
+  if(muteBtn){
+    muteBtn.classList.remove("muted");
+    muteBtn.innerHTML = icon("mic");
+    muteBtn.title = "Микрофон";
+  }
 
   callOverlay.classList.add("hidden");
 }
@@ -2091,7 +2408,10 @@ document.getElementById("muteCallBtn").onclick = () => {
   if(!localStream) return;
   isMuted = !isMuted;
   localStream.getAudioTracks().forEach(track => track.enabled = !isMuted);
-  document.getElementById("muteCallBtn").classList.toggle("muted", isMuted);
+  const btn = document.getElementById("muteCallBtn");
+  btn.classList.toggle("muted", isMuted);
+  btn.innerHTML = icon(isMuted ? "micOff" : "mic");
+  btn.title = isMuted ? "Включить микрофон" : "Выключить микрофон";
 };
 
 /* ===================== INIT ===================== */

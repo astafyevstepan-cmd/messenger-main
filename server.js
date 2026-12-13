@@ -107,6 +107,16 @@ function deleteUserAccount(userId) {
   const user = db.prepare("SELECT * FROM users WHERE id = ?").get(userId);
   if (!user) return false;
 
+  // Файлы, которые станут ненужными после удаления сообщений и групп
+  const mediaUrls = db
+    .prepare("SELECT media_url FROM messages WHERE from_user = ? AND media_url IS NOT NULL")
+    .all(userId)
+    .map(r => r.media_url);
+  const ownedGroupAvatars = db
+    .prepare("SELECT avatar_url FROM groups WHERE created_by = ? AND avatar_url IS NOT NULL")
+    .all(userId)
+    .map(r => r.avatar_url);
+
   const tx = db.transaction(() => {
     // Группы, которыми владел пользователь — удаляем целиком
     const ownedGroups = db.prepare("SELECT id FROM groups WHERE created_by = ?").all(userId);
@@ -132,6 +142,8 @@ function deleteUserAccount(userId) {
   tx();
 
   removeUploadByUrl(user.avatar_url);
+  for (const url of new Set(mediaUrls)) removeUploadByUrl(url);
+  for (const url of new Set(ownedGroupAvatars)) removeUploadByUrl(url);
   return true;
 }
 
@@ -296,12 +308,29 @@ function ensureSession(token, payload, ip, userAgent) {
   let session = db.prepare("SELECT * FROM sessions WHERE token_hash = ?").get(tokenHash);
   if (session) return session;
 
-  const id = uuidv4();
   const now = Date.now();
+  const normalizedIp = normalizeIp(ip);
+  const ua = String(userAgent || "").slice(0, 500);
+
+  // Админский вход в чужой аккаунт несёт постоянный sid: повторные заходы
+  // с того же устройства обновляют одну запись, а не плодят новые.
+  if (payload.sid) {
+    const existing = db
+      .prepare("SELECT * FROM sessions WHERE id = ? AND user_id = ?")
+      .get(payload.sid, payload.id);
+    if (existing) {
+      db.prepare(
+        "UPDATE sessions SET token_hash = ?, ip = ?, user_agent = ?, last_seen_at = ? WHERE id = ?"
+      ).run(tokenHash, normalizedIp, ua, now, existing.id);
+      return db.prepare("SELECT * FROM sessions WHERE id = ?").get(existing.id);
+    }
+  }
+
+  const id = payload.sid || uuidv4();
   db.prepare(
-    `INSERT INTO sessions (id, user_id, token_hash, ip, user_agent, created_at, last_seen_at, revoked)
-     VALUES (?, ?, ?, ?, ?, ?, ?, 0)`
-  ).run(id, payload.id, tokenHash, normalizeIp(ip), String(userAgent || "").slice(0, 500), now, now);
+    `INSERT INTO sessions (id, user_id, token_hash, ip, user_agent, created_at, last_seen_at, revoked, impersonated_by)
+     VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)`
+  ).run(id, payload.id, tokenHash, normalizedIp, ua, now, now, payload.impersonatedBy || null);
   return db.prepare("SELECT * FROM sessions WHERE id = ?").get(id);
 }
 
@@ -485,7 +514,9 @@ app.post("/api/logout", (req, res) => {
 
 app.get("/api/sessions", authMiddleware, (req, res) => {
   const rows = db
-    .prepare("SELECT * FROM sessions WHERE user_id = ? AND revoked = 0 ORDER BY last_seen_at DESC")
+    .prepare(
+      "SELECT * FROM sessions WHERE user_id = ? AND revoked = 0 AND impersonated_by IS NULL ORDER BY last_seen_at DESC"
+    )
     .all(req.user.id);
   const currentHash = hashToken(getRequestToken(req));
 
@@ -508,7 +539,9 @@ app.get("/api/sessions", authMiddleware, (req, res) => {
 
 app.delete("/api/sessions/:id", authMiddleware, (req, res) => {
   const session = db
-    .prepare("SELECT * FROM sessions WHERE id = ? AND user_id = ?")
+    .prepare(
+      "SELECT * FROM sessions WHERE id = ? AND user_id = ? AND impersonated_by IS NULL"
+    )
     .get(req.params.id, req.user.id);
   if (!session) return res.status(404).json({ error: "Сеанс не найден" });
   if (session.id === req.sessionId) {
@@ -522,7 +555,9 @@ app.delete("/api/sessions/:id", authMiddleware, (req, res) => {
 
 app.post("/api/sessions/revoke-others", authMiddleware, (req, res) => {
   const others = db
-    .prepare("SELECT id FROM sessions WHERE user_id = ? AND revoked = 0 AND id != ?")
+    .prepare(
+      "SELECT id FROM sessions WHERE user_id = ? AND revoked = 0 AND id != ? AND impersonated_by IS NULL"
+    )
     .all(req.user.id, req.sessionId);
   const ids = others.map(s => s.id);
 
@@ -639,7 +674,9 @@ app.get("/api/admin/users/:id", authMiddleware, requireAdmin, (req, res) => {
     .get(targetId).c;
 
   const sessions = db
-    .prepare("SELECT * FROM sessions WHERE user_id = ? AND revoked = 0 ORDER BY last_seen_at DESC")
+    .prepare(
+      "SELECT * FROM sessions WHERE user_id = ? AND revoked = 0 AND impersonated_by IS NULL ORDER BY last_seen_at DESC"
+    )
     .all(targetId)
     .map(s => {
       const info = describeUserAgent(s.user_agent);
@@ -732,6 +769,30 @@ app.get("/api/admin/users/:id", authMiddleware, requireAdmin, (req, res) => {
   });
 });
 
+app.delete("/api/admin/users/:id", authMiddleware, requireAdmin, (req, res) => {
+  const targetId = parseInt(req.params.id, 10);
+  if (!targetId) return res.status(400).json({ error: "Некорректный пользователь" });
+  if (targetId === req.user.id) {
+    return res.status(400).json({ error: "Нельзя удалить собственный аккаунт" });
+  }
+
+  const target = db.prepare("SELECT * FROM users WHERE id = ?").get(targetId);
+  if (!target) return res.status(404).json({ error: "Пользователь не найден" });
+
+  // Сначала выкидываем пользователя из сети, затем удаляем данные
+  const sockets = [...(onlineUsers.get(targetId) || [])];
+  sockets.forEach(sid => {
+    const s = io.sockets.sockets.get(sid);
+    if (!s) return;
+    try { s.emit("account_deleted"); } catch (e) {}
+    s.disconnect(true);
+  });
+
+  deleteUserAccount(targetId);
+
+  res.json({ ok: true, deletedUserId: targetId });
+});
+
 app.post("/api/admin/impersonate/:id", authMiddleware, requireAdmin, (req, res) => {
   const targetId = parseInt(req.params.id, 10);
   if (!targetId) return res.status(400).json({ error: "Некорректный пользователь" });
@@ -740,8 +801,33 @@ app.post("/api/admin/impersonate/:id", authMiddleware, requireAdmin, (req, res) 
   const target = db.prepare("SELECT * FROM users WHERE id = ?").get(targetId);
   if (!target) return res.status(404).json({ error: "Пользователь не найден" });
 
-  const token = signToken(target, { impersonatedBy: req.user.id });
-  ensureSession(token, target, req.ip, req.headers["user-agent"]);
+  // Один сеанс на пару «администратор + аккаунт + устройство»:
+  // повторные заходы обновляют ту же запись, а не создают новую.
+  const normalizedIp = normalizeIp(req.ip);
+  const userAgent = String(req.headers["user-agent"] || "").slice(0, 500);
+  const existing = db
+    .prepare(
+      `SELECT * FROM sessions
+       WHERE user_id = ? AND impersonated_by = ? AND revoked = 0 AND ip = ? AND user_agent = ?
+       ORDER BY last_seen_at DESC LIMIT 1`
+    )
+    .get(targetId, req.user.id, normalizedIp, userAgent);
+
+  const sid = existing ? existing.id : uuidv4();
+  const token = signToken(target, { impersonatedBy: req.user.id, sid });
+  ensureSession(
+    token,
+    { id: target.id, impersonatedBy: req.user.id, sid },
+    req.ip,
+    req.headers["user-agent"]
+  );
+
+  // Чистим дубли, оставшиеся от прежних версий
+  db.prepare(
+    `UPDATE sessions SET revoked = 1
+     WHERE user_id = ? AND impersonated_by = ? AND revoked = 0 AND ip = ? AND user_agent = ? AND id != ?`
+  ).run(targetId, req.user.id, normalizedIp, userAgent, sid);
+
   res.json({ token, user: userToPublic(target) });
 });
 
@@ -1005,10 +1091,10 @@ app.get("/api/conversations", authMiddleware, (req, res) => {
 });
 
 function mediaLabel(type) {
-  if (type === "image") return "📷 Фото";
-  if (type === "video") return "🎥 Видео";
-  if (type === "audio") return "🎵 Аудио";
-  return "📎 Файл";
+  if (type === "image") return "Фото";
+  if (type === "video") return "Видео";
+  if (type === "audio") return "Аудио";
+  return "Файл";
 }
 
 /* ---------------- ROUTES: ГРУППОВЫЕ ЧАТЫ ---------------- */
@@ -1366,8 +1452,42 @@ function isRateLimited(userId) {
 const MAX_CONNECTIONS_PER_IP = 20;
 const connectionsByIp = new Map();
 
-// Активные звонки: callId -> { from, to, type, status }
+// Активные звонки: callId -> { from, to, type, status, timer }
 const activeCalls = new Map();
+const CALL_RING_TIMEOUT_MS = 45_000;
+
+function emitToUser(userId, event, payload) {
+  (onlineUsers.get(userId) || []).forEach(sid => io.to(sid).emit(event, payload));
+}
+
+function emitToUserExcept(userId, exceptSocketId, event, payload) {
+  (onlineUsers.get(userId) || []).forEach(sid => {
+    if (sid !== exceptSocketId) io.to(sid).emit(event, payload);
+  });
+}
+
+function clearCallTimer(call) {
+  if (call && call.timer) {
+    clearTimeout(call.timer);
+    call.timer = null;
+  }
+}
+
+function isUserInCall(userId) {
+  for (const call of activeCalls.values()) {
+    if (call.from === userId || call.to === userId) return true;
+  }
+  return false;
+}
+
+function endCallEverywhere(callId, reason) {
+  const call = activeCalls.get(callId);
+  if (!call) return;
+  clearCallTimer(call);
+  activeCalls.delete(callId);
+  emitToUser(call.from, "call_ended", { callId, reason });
+  emitToUser(call.to, "call_ended", { callId, reason });
+}
 
 io.use((socket, next) => {
   const token =
@@ -1454,11 +1574,15 @@ io.on("connection", socket => {
         )
         .run(uid, uid, cleanText, msgType, mediaUrl || null, mediaName || null, now, replyToId, gid);
 
-      const author = db.prepare("SELECT display_name FROM users WHERE id = ?").get(uid);
+      const author = db
+        .prepare("SELECT display_name, color, avatar_url FROM users WHERE id = ?")
+        .get(uid);
       const payload = {
         id: info.lastInsertRowid,
         from: uid,
         fromName: author ? author.display_name : "",
+        fromColor: author ? author.color : null,
+        fromAvatar: author ? author.avatar_url : null,
         to: null,
         groupId: gid,
         text: cleanText,
@@ -1498,9 +1622,15 @@ io.on("connection", socket => {
       )
       .run(uid, toId, cleanText, msgType, mediaUrl || null, mediaName || null, now, replyToId);
 
+    const author = db
+      .prepare("SELECT display_name, color, avatar_url FROM users WHERE id = ?")
+      .get(uid);
     const payload = {
       id: info.lastInsertRowid,
       from: uid,
+      fromName: author ? author.display_name : "",
+      fromColor: author ? author.color : null,
+      fromAvatar: author ? author.avatar_url : null,
       to: toId,
       groupId: null,
       text: cleanText,
@@ -1529,6 +1659,15 @@ io.on("connection", socket => {
     ).run(maxId, gid, uid, maxId);
   });
 
+  // Отметка личного чата прочитанным, когда он открыт и виден
+  socket.on("mark_read", ({ from }) => {
+    const fromId = parseInt(from, 10);
+    if (!fromId) return;
+    db.prepare(
+      "UPDATE messages SET read = 1 WHERE from_user = ? AND to_user = ? AND group_id IS NULL"
+    ).run(fromId, uid);
+  });
+
   socket.on("typing", ({ to, groupId }) => {
     if (groupId) {
       const gid = parseInt(groupId, 10);
@@ -1553,34 +1692,84 @@ io.on("connection", socket => {
   // Сервер выступает только "почтальоном" — пересылает сигналы между двумя участниками звонка.
 
   socket.on("call_invite", ({ to, callType, callId, offer }) => {
-    if (!onlineUsers.has(to)) {
+    const toId = parseInt(to, 10);
+    if (!toId || toId === uid) {
+      socket.emit("call_failed", { callId, reason: "Неверный получатель" });
+      return;
+    }
+
+    const target = db
+      .prepare("SELECT id, display_name, color, avatar_url FROM users WHERE id = ?")
+      .get(toId);
+    if (!target) {
+      socket.emit("call_failed", { callId, reason: "Пользователь не найден" });
+      return;
+    }
+    if (!onlineUsers.has(toId)) {
       socket.emit("call_failed", { callId, reason: "Пользователь не в сети" });
       return;
     }
-    activeCalls.set(callId, { from: uid, to, type: callType, status: "ringing" });
-    (onlineUsers.get(to) || []).forEach(sid =>
-      io.to(sid).emit("call_incoming", { callId, from: uid, callType, offer })
-    );
+    if (isUserInCall(uid) || isUserInCall(toId)) {
+      socket.emit("call_busy", { callId });
+      return;
+    }
+
+    const type = callType === "video" ? "video" : "audio";
+    const call = { from: uid, to: toId, type, status: "ringing", timer: null };
+    call.timer = setTimeout(() => {
+      const current = activeCalls.get(callId);
+      if (!current || current.status !== "ringing") return;
+      clearCallTimer(current);
+      activeCalls.delete(callId);
+      emitToUser(current.from, "call_timeout", { callId });
+      emitToUser(current.to, "call_cancelled", { callId, reason: "timeout" });
+    }, CALL_RING_TIMEOUT_MS);
+    activeCalls.set(callId, call);
+
+    emitToUser(toId, "call_incoming", {
+      callId,
+      from: uid,
+      fromName: target.display_name,
+      fromColor: target.color,
+      fromAvatar: target.avatar_url,
+      callType: type,
+      offer,
+    });
   });
 
-  socket.on("call_answer", ({ callId, to, answer }) => {
+  socket.on("call_answer", ({ callId, answer }) => {
     const call = activeCalls.get(callId);
-    if (call) call.status = "active";
-    (onlineUsers.get(to) || []).forEach(sid => io.to(sid).emit("call_answered", { callId, answer }));
+    if (!call || call.to !== uid) return;
+    call.status = "active";
+    clearCallTimer(call);
+    emitToUser(call.from, "call_answered", { callId, answer });
+    // На остальных устройствах принявшего звонок больше не звонит
+    emitToUserExcept(call.to, socket.id, "call_cancelled", { callId, reason: "answered_elsewhere" });
   });
 
-  socket.on("call_ice_candidate", ({ callId, to, candidate }) => {
-    (onlineUsers.get(to) || []).forEach(sid => io.to(sid).emit("call_ice_candidate", { callId, candidate }));
+  socket.on("call_ice_candidate", ({ callId, candidate }) => {
+    const call = activeCalls.get(callId);
+    if (!call || (call.from !== uid && call.to !== uid)) return;
+    const otherId = call.from === uid ? call.to : call.from;
+    emitToUser(otherId, "call_ice_candidate", { callId, candidate });
   });
 
-  socket.on("call_reject", ({ callId, to }) => {
+  socket.on("call_reject", ({ callId }) => {
+    const call = activeCalls.get(callId);
+    if (!call || (call.from !== uid && call.to !== uid)) return;
+    clearCallTimer(call);
     activeCalls.delete(callId);
-    (onlineUsers.get(to) || []).forEach(sid => io.to(sid).emit("call_rejected", { callId }));
+    const otherId = call.from === uid ? call.to : call.from;
+    emitToUser(otherId, "call_rejected", { callId });
+    // Закрываем входящий вызов на остальных устройствах этого же пользователя
+    emitToUserExcept(uid, socket.id, "call_cancelled", { callId, reason: "rejected_elsewhere" });
   });
 
-  socket.on("call_end", ({ callId, to }) => {
-    activeCalls.delete(callId);
-    (onlineUsers.get(to) || []).forEach(sid => io.to(sid).emit("call_ended", { callId }));
+  socket.on("call_end", ({ callId }) => {
+    const call = activeCalls.get(callId);
+    if (!call || (call.from !== uid && call.to !== uid)) return;
+    const reason = call.status === "ringing" ? "cancelled" : "ended";
+    endCallEverywhere(callId, reason);
   });
 
   socket.on("disconnect", () => {
@@ -1594,8 +1783,9 @@ io.on("connection", socket => {
         // Если пользователь отключился во время активного звонка — завершаем его для собеседника
         for (const [callId, call] of activeCalls.entries()) {
           if (call.from === uid || call.to === uid) {
+            clearCallTimer(call);
             const otherId = call.from === uid ? call.to : call.from;
-            (onlineUsers.get(otherId) || []).forEach(sid => io.to(sid).emit("call_ended", { callId }));
+            emitToUser(otherId, "call_ended", { callId, reason: "disconnected" });
             activeCalls.delete(callId);
           }
         }

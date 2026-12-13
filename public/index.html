@@ -4,7 +4,8 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Messenger</title>
-<link rel="stylesheet" href="style.css?v=7">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='9' fill='%234a9dff'/%3E%3Cpath d='M25 15.2a6.6 6.6 0 0 1-7 6.6 7 7 0 0 1-2.7-.5L10 23l1.2-3.6a6.6 6.6 0 1 1 13.8-4.2z' fill='none' stroke='white' stroke-width='1.8' stroke-linejoin='round'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="style.css?v=10">
 </head>
 <body>
 
@@ -16,7 +17,9 @@
 <!-- ============ AUTH SCREEN ============ -->
 <div class="auth-screen" id="authScreen">
   <div class="auth-card">
-    <div class="auth-logo">💬</div>
+    <div class="auth-logo">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M21 11.5a8.4 8.4 0 0 1-9 8.4 9 9 0 0 1-3.4-.7L3 21l1.6-4.6A8.4 8.4 0 1 1 21 11.5z"/><circle cx="8.5" cy="11.5" r=".9" fill="currentColor" stroke="none"/><circle cx="12" cy="11.5" r=".9" fill="currentColor" stroke="none"/><circle cx="15.5" cy="11.5" r=".9" fill="currentColor" stroke="none"/></svg>
+    </div>
     <h1>Messenger</h1>
     <p class="auth-sub">Общайтесь с любого устройства</p>
 
@@ -30,7 +33,9 @@
       <input type="text" id="loginUsername" placeholder="Логин" autocomplete="username" required>
       <div class="password-field">
         <input type="password" id="loginPassword" placeholder="Пароль" autocomplete="current-password" required>
-        <button type="button" class="password-toggle" data-toggle-password="loginPassword" aria-label="Показать пароль" aria-pressed="false" tabindex="-1">👁️</button>
+        <button type="button" class="password-toggle" data-toggle-password="loginPassword" aria-label="Показать пароль" aria-pressed="false" tabindex="-1">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" class="ic-eye"><path d="M1.5 12S5.5 4.5 12 4.5 22.5 12 22.5 12 18.5 19.5 12 19.5 1.5 12 1.5 12z"/><circle cx="12" cy="12" r="3"/></svg>
+        </button>
       </div>
       <button type="submit" class="auth-btn">Войти</button>
       <div class="auth-link" id="forgotPasswordLink">Забыли пароль?</div>
@@ -44,7 +49,9 @@
       <input type="email" id="regEmail" placeholder="Email (для восстановления пароля, необязательно)" autocomplete="email">
       <div class="password-field">
         <input type="password" id="regPassword" placeholder="Придумайте пароль" autocomplete="new-password" required>
-        <button type="button" class="password-toggle" data-toggle-password="regPassword" aria-label="Показать пароль" aria-pressed="false" tabindex="-1">👁️</button>
+        <button type="button" class="password-toggle" data-toggle-password="regPassword" aria-label="Показать пароль" aria-pressed="false" tabindex="-1">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" class="ic-eye"><path d="M1.5 12S5.5 4.5 12 4.5 22.5 12 22.5 12 18.5 19.5 12 19.5 1.5 12 1.5 12z"/><circle cx="12" cy="12" r="3"/></svg>
+        </button>
       </div>
       <button type="submit" class="auth-btn">Создать аккаунт</button>
       <div class="auth-error" id="registerError"></div>
@@ -55,7 +62,10 @@
       <p class="auth-sub" style="margin-bottom:14px;">Укажите email, привязанный к аккаунту — пришлём ссылку для сброса пароля</p>
       <input type="email" id="forgotEmail" placeholder="Ваш email" required>
       <button type="submit" class="auth-btn">Отправить ссылку</button>
-      <div class="auth-link" id="backToLoginLink">← Назад ко входу</div>
+      <div class="auth-link" id="backToLoginLink">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" class="ic-back"><path d="M19 12H5M12 19l-7-7 7-7"/></svg>
+        Назад ко входу
+      </div>
       <div class="auth-error" id="forgotError"></div>
       <div class="auth-success" id="forgotSuccess"></div>
     </form>
@@ -68,10 +78,18 @@
     <div class="sidebar-header">
       <div class="my-avatar" id="myAvatar">Я</div>
       <div class="title" id="myName">Мессенджер</div>
-      <button class="icon-btn" id="newGroupBtn" title="Создать группу">👥</button>
-      <button class="icon-btn hidden" id="adminBtn" title="Администрирование">🛡️</button>
-      <button class="icon-btn" id="settingsBtn" title="Настройки профиля">⚙️</button>
-      <button class="icon-btn" id="logoutBtn" title="Выйти">⏻</button>
+      <button class="icon-btn" id="newGroupBtn" title="Создать группу" aria-label="Создать группу">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M17 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9.5" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75"/></svg>
+      </button>
+      <button class="icon-btn hidden" id="adminBtn" title="Администрирование" aria-label="Администрирование">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+      </button>
+      <button class="icon-btn" id="settingsBtn" title="Настройки профиля" aria-label="Настройки профиля">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+      </button>
+      <button class="icon-btn" id="logoutBtn" title="Выйти" aria-label="Выйти">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><path d="M16 17l5-5-5-5M21 12H9"/></svg>
+      </button>
     </div>
     <div class="search-box">
       <input type="text" id="searchInput" placeholder="Найти пользователя...">
@@ -81,7 +99,9 @@
 
   <div class="chat-window" id="chatWindow">
     <div class="empty-state" id="emptyState">
-      <div class="icon">💬</div>
+      <div class="icon">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+      </div>
       <div>Выберите чат, найдите пользователя или создайте группу, чтобы начать общение</div>
     </div>
   </div>
@@ -92,7 +112,9 @@
   <div class="modal-card">
     <div class="modal-header">
       <h2>Настройки профиля</h2>
-      <button class="modal-close" id="closeSettingsBtn">✕</button>
+      <button class="modal-close" id="closeSettingsBtn" aria-label="Закрыть">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6L6 18M6 6l12 12"/></svg>
+      </button>
     </div>
 
     <div class="modal-body">
@@ -128,11 +150,15 @@
       <form id="changePasswordForm" class="settings-form">
         <div class="password-field">
           <input type="password" id="currentPasswordInput" placeholder="Текущий пароль" autocomplete="current-password" required>
-          <button type="button" class="password-toggle" data-toggle-password="currentPasswordInput" aria-label="Показать пароль" aria-pressed="false" tabindex="-1">👁️</button>
+          <button type="button" class="password-toggle" data-toggle-password="currentPasswordInput" aria-label="Показать пароль" aria-pressed="false" tabindex="-1">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" class="ic-eye"><path d="M1.5 12S5.5 4.5 12 4.5 22.5 12 22.5 12 18.5 19.5 12 19.5 1.5 12 1.5 12z"/><circle cx="12" cy="12" r="3"/></svg>
+          </button>
         </div>
         <div class="password-field">
           <input type="password" id="newPasswordInput" placeholder="Новый пароль" autocomplete="new-password" required>
-          <button type="button" class="password-toggle" data-toggle-password="newPasswordInput" aria-label="Показать пароль" aria-pressed="false" tabindex="-1">👁️</button>
+          <button type="button" class="password-toggle" data-toggle-password="newPasswordInput" aria-label="Показать пароль" aria-pressed="false" tabindex="-1">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" class="ic-eye"><path d="M1.5 12S5.5 4.5 12 4.5 22.5 12 22.5 12 18.5 19.5 12 19.5 1.5 12 1.5 12z"/><circle cx="12" cy="12" r="3"/></svg>
+          </button>
         </div>
         <button type="submit" class="auth-btn">Обновить пароль</button>
         <div class="auth-error" id="changePasswordError"></div>
@@ -157,7 +183,9 @@
       <form id="deleteAccountForm" class="settings-form">
         <div class="password-field">
           <input type="password" id="deleteAccountPassword" placeholder="Пароль для подтверждения" autocomplete="current-password" required>
-          <button type="button" class="password-toggle" data-toggle-password="deleteAccountPassword" aria-label="Показать пароль" aria-pressed="false" tabindex="-1">👁️</button>
+          <button type="button" class="password-toggle" data-toggle-password="deleteAccountPassword" aria-label="Показать пароль" aria-pressed="false" tabindex="-1">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" class="ic-eye"><path d="M1.5 12S5.5 4.5 12 4.5 22.5 12 22.5 12 18.5 19.5 12 19.5 1.5 12 1.5 12z"/><circle cx="12" cy="12" r="3"/></svg>
+          </button>
         </div>
         <button type="submit" class="danger-btn" id="deleteAccountBtn">Удалить аккаунт навсегда</button>
         <div class="auth-error" id="deleteAccountError"></div>
@@ -171,7 +199,9 @@
   <div class="modal-card">
     <div class="modal-header">
       <h2>Новая группа</h2>
-      <button class="modal-close" id="closeCreateGroupBtn">✕</button>
+      <button class="modal-close" id="closeCreateGroupBtn" aria-label="Закрыть">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6L6 18M6 6l12 12"/></svg>
+      </button>
     </div>
     <div class="modal-body">
       <form id="createGroupForm" class="settings-form">
@@ -191,7 +221,9 @@
   <div class="modal-card">
     <div class="modal-header">
       <h2>Добавить участников</h2>
-      <button class="modal-close" id="closeAddMembersBtn">✕</button>
+      <button class="modal-close" id="closeAddMembersBtn" aria-label="Закрыть">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6L6 18M6 6l12 12"/></svg>
+      </button>
     </div>
     <div class="modal-body">
       <input type="text" id="addMemberSearch" class="settings-search" placeholder="Поиск по имени или логину...">
@@ -207,7 +239,9 @@
   <div class="modal-card">
     <div class="modal-header">
       <h2>О группе</h2>
-      <button class="modal-close" id="closeGroupInfoBtn">✕</button>
+      <button class="modal-close" id="closeGroupInfoBtn" aria-label="Закрыть">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6L6 18M6 6l12 12"/></svg>
+      </button>
     </div>
     <div class="modal-body" id="groupInfoBody"></div>
   </div>
@@ -218,7 +252,9 @@
   <div class="modal-card wide">
     <div class="modal-header">
       <h2>Администрирование</h2>
-      <button class="modal-close" id="closeAdminBtn">✕</button>
+      <button class="modal-close" id="closeAdminBtn" aria-label="Закрыть">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6L6 18M6 6l12 12"/></svg>
+      </button>
     </div>
     <div class="modal-body">
       <input type="text" id="adminSearch" class="settings-search" placeholder="Поиск по имени или логину...">
@@ -233,7 +269,9 @@
   <div class="modal-card wide">
     <div class="modal-header">
       <h2>Аккаунт пользователя</h2>
-      <button class="modal-close" id="closeAdminUserBtn">✕</button>
+      <button class="modal-close" id="closeAdminUserBtn" aria-label="Закрыть">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6L6 18M6 6l12 12"/></svg>
+      </button>
     </div>
     <div class="modal-body" id="adminUserBody"></div>
   </div>
@@ -252,12 +290,20 @@
     </div>
 
     <div class="call-actions" id="callActionsIncoming">
-      <button class="call-btn reject" id="rejectCallBtn">✕</button>
-      <button class="call-btn accept" id="acceptCallBtn">✓</button>
+      <button class="call-btn reject" id="rejectCallBtn" title="Отклонить" aria-label="Отклонить">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6L6 18M6 6l12 12"/></svg>
+      </button>
+      <button class="call-btn accept" id="acceptCallBtn" title="Принять" aria-label="Принять">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6L9 17l-5-5"/></svg>
+      </button>
     </div>
     <div class="call-actions hidden" id="callActionsActive">
-      <button class="call-btn mute" id="muteCallBtn" title="Микрофон">🎤</button>
-      <button class="call-btn reject" id="endCallBtn" title="Завершить">✕</button>
+      <button class="call-btn mute" id="muteCallBtn" title="Микрофон" aria-label="Микрофон">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2M12 19v4M8 23h8"/></svg>
+      </button>
+      <button class="call-btn reject" id="endCallBtn" title="Завершить" aria-label="Завершить">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6L6 18M6 6l12 12"/></svg>
+      </button>
     </div>
   </div>
 </div>
@@ -267,6 +313,6 @@
 </audio>
 
 <script src="/socket.io/socket.io.js"></script>
-<script src="app.js?v=7"></script>
+<script src="app.js?v=10"></script>
 </body>
 </html>
