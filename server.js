@@ -1454,7 +1454,8 @@ const connectionsByIp = new Map();
 
 // Активные звонки: callId -> { from, to, type, status, timer }
 const activeCalls = new Map();
-const CALL_RING_TIMEOUT_MS = 45_000;
+const CALL_RING_TIMEOUT_MS =
+  parseInt(process.env.CALL_RING_TIMEOUT_MS, 10) || 45_000;
 
 function emitToUser(userId, event, payload) {
   (onlineUsers.get(userId) || []).forEach(sid => io.to(sid).emit(event, payload));
@@ -1698,9 +1699,7 @@ io.on("connection", socket => {
       return;
     }
 
-    const target = db
-      .prepare("SELECT id, display_name, color, avatar_url FROM users WHERE id = ?")
-      .get(toId);
+    const target = db.prepare("SELECT id FROM users WHERE id = ?").get(toId);
     if (!target) {
       socket.emit("call_failed", { callId, reason: "Пользователь не найден" });
       return;
@@ -1710,10 +1709,16 @@ io.on("connection", socket => {
       return;
     }
     if (isUserInCall(uid) || isUserInCall(toId)) {
-      socket.emit("call_busy", { callId });
+      socket.emit("call_busy", {
+        callId,
+        reason: isUserInCall(uid) ? "Вы уже в разговоре" : "Пользователь занят",
+      });
       return;
     }
 
+    const caller = db
+      .prepare("SELECT display_name, color, avatar_url FROM users WHERE id = ?")
+      .get(uid);
     const type = callType === "video" ? "video" : "audio";
     const call = { from: uid, to: toId, type, status: "ringing", timer: null };
     call.timer = setTimeout(() => {
@@ -1729,9 +1734,9 @@ io.on("connection", socket => {
     emitToUser(toId, "call_incoming", {
       callId,
       from: uid,
-      fromName: target.display_name,
-      fromColor: target.color,
-      fromAvatar: target.avatar_url,
+      fromName: caller ? caller.display_name : "",
+      fromColor: caller ? caller.color : null,
+      fromAvatar: caller ? caller.avatar_url : null,
       callType: type,
       offer,
     });

@@ -28,6 +28,8 @@ let pendingIceCandidates = [];
 let remoteDescriptionSet = false;
 let callCloseTimer = null;
 let connectedSoundPlayed = false;
+let iceSendEnabled = false;
+let outgoingIceQueue = [];
 
 const ICE_SERVERS = {
   iceServers: [
@@ -464,6 +466,9 @@ function resetToAuthScreen(message){
   localStorage.removeItem("adminToken");
   localStorage.removeItem("adminName");
   document.body.classList.remove("impersonating");
+  stopRingtone();
+  closeCallUI();
+  document.title = "Messenger";
   if(socket){ try{ socket.disconnect(); }catch(e){} }
   currentUser = null;
   activeChatKey = null;
@@ -562,6 +567,9 @@ function connectSocket(){
       if(isIncoming && !document.hidden){
         if(msg.groupId) socket.emit("mark_group_read", { groupId: msg.groupId });
         else socket.emit("mark_read", { from: msg.from });
+        const opened = conversations.find(c => c.key === key);
+        if(opened) opened.unread = 0;
+        updateTitleUnread();
       }
     }
     loadConversations();
@@ -660,10 +668,10 @@ function connectSocket(){
   socket.on("call_ice_candidate", handleRemoteIceCandidate);
   socket.on("call_rejected", handleCallRejected);
   socket.on("call_ended", handleCallEnded);
-  socket.on("call_failed", ({ reason }) => {
-    alert("Не удалось позвонить: " + reason);
-    closeCallUI();
-  });
+  socket.on("call_failed", handleCallFailed);
+  socket.on("call_busy", handleCallBusy);
+  socket.on("call_timeout", handleCallTimeout);
+  socket.on("call_cancelled", handleCallCancelled);
 }
 
 /* ===================== CONVERSATIONS / CHAT LIST ===================== */
@@ -702,6 +710,7 @@ async function loadConversations(){
     }
 
     if(!searchMode) renderChatList();
+    updateTitleUnread();
   }catch(e){ console.error(e); }
 }
 
@@ -1156,6 +1165,7 @@ async function sendMessage(){
         text: text || "",
         replyTo: replyingTo ? replyingTo.id : null,
       }, isGroupChat() ? { groupId: activeChat.id } : { to: activeChat.id }));
+      playMessageSentSound();
       cancelAttachment();
       cancelReply();
       input.value = "";
@@ -1174,6 +1184,7 @@ async function sendMessage(){
     type: "text",
     replyTo: replyingTo ? replyingTo.id : null,
   }, isGroupChat() ? { groupId: activeChat.id } : { to: activeChat.id }));
+  playMessageSentSound();
   input.value = "";
   cancelReply();
 }
@@ -1615,11 +1626,81 @@ document.getElementById("settingsBtn").onclick = () => {
   }
   document.getElementById("deleteAccountError").textContent = "";
 
+  fillSoundSettings();
   loadSessions();
   settingsModal.classList.remove("hidden");
 };
 document.getElementById("closeSettingsBtn").onclick = () => settingsModal.classList.add("hidden");
 settingsModal.addEventListener("click", e => { if(e.target === settingsModal) settingsModal.classList.add("hidden"); });
+
+/* Звуки и уведомления */
+const soundToggle = document.getElementById("soundToggle");
+const notificationToggle = document.getElementById("notificationToggle");
+const notificationHint = document.getElementById("notificationHint");
+
+function fillSoundSettings(){
+  if(soundToggle) soundToggle.checked = soundEnabled();
+
+  if(!notificationToggle) return;
+  const supported = notificationsSupported();
+  notificationToggle.disabled = !supported;
+  notificationToggle.checked = supported && notificationsEnabled();
+
+  if(notificationHint){
+    if(!supported){
+      notificationHint.textContent = "Этот браузер не поддерживает уведомления на рабочем столе.";
+    }else if(Notification.permission === "denied"){
+      notificationHint.textContent = "Уведомления заблокированы в настройках браузера — разрешите их для этого сайта.";
+    }else{
+      notificationHint.textContent = "Показывать уведомления, когда вкладка свёрнута или открыт другой чат.";
+    }
+  }
+}
+
+if(soundToggle){
+  soundToggle.addEventListener("change", () => {
+    localStorage.setItem(SOUND_PREF_KEY, soundToggle.checked ? "1" : "0");
+    if(soundToggle.checked){
+      unlockAudio();
+      playMessageSound();
+    }
+  });
+}
+
+if(notificationToggle){
+  notificationToggle.addEventListener("change", async () => {
+    if(!notificationToggle.checked){
+      localStorage.setItem(NOTIFY_PREF_KEY, "0");
+      fillSoundSettings();
+      return;
+    }
+
+    const result = await requestNotificationPermission();
+    if(result === "granted"){
+      localStorage.setItem(NOTIFY_PREF_KEY, "1");
+      playNotificationSound();
+      showDesktopNotification({
+        title: "Уведомления включены",
+        body: "Мы сообщим о новых сообщениях и звонках.",
+        icon: "/icon.svg",
+      });
+    }else{
+      localStorage.setItem(NOTIFY_PREF_KEY, "0");
+      notificationToggle.checked = false;
+    }
+    fillSoundSettings();
+  });
+}
+
+/* Прочитанные личные сообщения при возврате во вкладку */
+document.addEventListener("visibilitychange", () => {
+  if(document.hidden) return;
+  updateTitleUnread();
+  if(activeChat && activeChat.type === "user" && socket){
+    socket.emit("mark_read", { from: activeChat.id });
+    loadConversations();
+  }
+});
 
 document.getElementById("avatarFileInput").addEventListener("change", async e => {
   const file = e.target.files[0];
@@ -2205,7 +2286,6 @@ const remoteVideoEl = document.getElementById("remoteVideo");
 const localVideoEl = document.getElementById("localVideo");
 const callActionsIncoming = document.getElementById("callActionsIncoming");
 const callActionsActive = document.getElementById("callActionsActive");
-const ringtoneAudio = document.getElementById("ringtoneAudio");
 
 let pendingIncomingOffer = null;
 let currentCallType = "audio";
@@ -2215,11 +2295,17 @@ function genCallId(){
 }
 
 async function startCall(type){
-  if(!activeChat || isGroupChat()) return;
+  if(!activeChat || isGroupChat() || currentCallId) return;
+
   currentCallType = type;
   currentCallId = genCallId();
   currentCallPeerId = activeChat.id;
   isCaller = true;
+  pendingIceCandidates = [];
+  remoteDescriptionSet = false;
+  connectedSoundPlayed = false;
+  iceSendEnabled = false;
+  outgoingIceQueue = [];
 
   showCallUI(activeChat, type, "Вызов...");
 
@@ -2237,57 +2323,107 @@ async function startCall(type){
     await peerConnection.setLocalDescription(offer);
 
     socket.emit("call_invite", { to: currentCallPeerId, callType: type, callId: currentCallId, offer });
+    iceSendEnabled = true;
+    outgoingIceQueue.forEach(candidate => {
+      socket.emit("call_ice_candidate", { callId: currentCallId, candidate });
+    });
+    outgoingIceQueue = [];
+    startRingtone("outgoing");
   }catch(err){
-    alert("Не удалось получить доступ к камере/микрофону: " + err.message);
-    closeCallUI();
+    finishCallNotice("Нет доступа к камере/микрофону", { sound: "failed" });
   }
+}
+
+function flushPendingIce(){
+  if(!peerConnection || !remoteDescriptionSet) return;
+  const queue = pendingIceCandidates;
+  pendingIceCandidates = [];
+  queue.forEach(candidate => {
+    peerConnection.addIceCandidate(new RTCIceCandidate(candidate)).catch(()=>{});
+  });
 }
 
 function createPeerConnection(){
   const pc = new RTCPeerConnection(ICE_SERVERS);
 
   pc.onicecandidate = (event) => {
-    if(event.candidate && currentCallPeerId){
-      socket.emit("call_ice_candidate", { callId: currentCallId, to: currentCallPeerId, candidate: event.candidate });
+    if(!event.candidate || !currentCallPeerId) return;
+    // Не отправляем ICE раньше call_invite: сервер ещё не знает о звонке
+    if(isCaller && !iceSendEnabled){
+      outgoingIceQueue.push(event.candidate);
+      return;
     }
+    socket.emit("call_ice_candidate", { callId: currentCallId, candidate: event.candidate });
   };
 
   pc.ontrack = (event) => {
-    remoteVideoEl.srcObject = event.streams[0];
-    callVideoWrap.classList.remove("hidden");
+    const stream = event.streams[0];
+    remoteVideoEl.srcObject = stream;
+    const hasVideo = !!(stream && stream.getVideoTracks().length);
+    if(currentCallType === "video" && hasVideo){
+      callVideoWrap.classList.remove("hidden");
+    }
   };
 
   pc.onconnectionstatechange = () => {
+    if(pc !== peerConnection) return;
     if(pc.connectionState === "connected"){
+      stopRingtone();
       callStatusEl.textContent = "На связи";
-      ringtoneAudio.pause();
-    }
-    if(["disconnected","failed","closed"].includes(pc.connectionState)){
-      // не форсим здесь closeCallUI, ждём явного call_ended, чтобы избежать гонок
+      if(!connectedSoundPlayed){
+        connectedSoundPlayed = true;
+        playCallConnectedSound();
+      }
+    }else if(pc.connectionState === "failed"){
+      finishCallNotice("Не удалось соединиться", { sound: "failed" });
     }
   };
 
   return pc;
 }
 
-function handleIncomingCall({ callId, from, callType, offer }){
+function handleIncomingCall({ callId, from, fromName, fromColor, fromAvatar, callType, offer }){
+  // Уже в звонке — отклоняем новый, не ломая текущий
+  if(currentCallId){
+    socket.emit("call_reject", { callId, to: from });
+    return;
+  }
+
   currentCallId = callId;
   currentCallPeerId = from;
   isCaller = false;
   pendingIncomingOffer = offer;
+  pendingIceCandidates = [];
+  remoteDescriptionSet = false;
+  connectedSoundPlayed = false;
+  iceSendEnabled = false;
+  outgoingIceQueue = [];
 
-  const conv = conversations.find(c => c.type === "user" && c.id === from) || { displayName: "Неизвестный", color: "#888" };
+  const conv = conversations.find(c => c.type === "user" && c.id === from) || {
+    displayName: fromName || "Неизвестный",
+    color: fromColor || "#888",
+    avatarUrl: fromAvatar || null,
+  };
+
   showCallUI(conv, callType, callType === "video" ? "Входящий видеозвонок" : "Входящий звонок");
-  callActionsIncoming.classList.remove("hidden");
-  callActionsActive.classList.add("hidden");
+  startRingtone("incoming");
 
-  ringtoneAudio.play().catch(()=>{});
+  if(document.hidden){
+    callNotification = showDesktopNotification({
+      title: callType === "video" ? "Входящий видеозвонок" : "Входящий звонок",
+      body: (conv.displayName || "Неизвестный") + " звонит вам",
+      icon: conv.avatarUrl || "/icon.svg",
+      tag: "call:" + callId,
+    });
+  }
 }
 
 document.getElementById("acceptCallBtn").onclick = async () => {
-  ringtoneAudio.pause();
+  stopRingtone();
+  clearCallNotification();
 
   const isVideo = callStatusEl.dataset.type === "video";
+  if(!pendingIncomingOffer) return;
 
   try{
     localStream = await navigator.mediaDevices.getUserMedia({ audio: true, video: isVideo });
@@ -2300,17 +2436,20 @@ document.getElementById("acceptCallBtn").onclick = async () => {
     localStream.getTracks().forEach(track => peerConnection.addTrack(track, localStream));
 
     await peerConnection.setRemoteDescription(new RTCSessionDescription(pendingIncomingOffer));
+    remoteDescriptionSet = true;
+    flushPendingIce();
+
     const answer = await peerConnection.createAnswer();
     await peerConnection.setLocalDescription(answer);
 
-    socket.emit("call_answer", { callId: currentCallId, to: currentCallPeerId, answer });
+    socket.emit("call_answer", { callId: currentCallId, answer });
 
     callActionsIncoming.classList.add("hidden");
     callActionsActive.classList.remove("hidden");
     callStatusEl.textContent = "Соединение...";
   }catch(err){
-    alert("Не удалось принять звонок: " + err.message);
-    rejectCall();
+    if(currentCallId) socket.emit("call_reject", { callId: currentCallId });
+    finishCallNotice("Не удалось принять звонок", { sound: "failed" });
   }
 };
 
@@ -2318,43 +2457,137 @@ document.getElementById("rejectCallBtn").onclick = rejectCall;
 document.getElementById("endCallBtn").onclick = endCall;
 
 function rejectCall(){
-  ringtoneAudio.pause();
-  if(currentCallId && currentCallPeerId){
-    socket.emit("call_reject", { callId: currentCallId, to: currentCallPeerId });
+  stopRingtone();
+  clearCallNotification();
+  if(currentCallId){
+    socket.emit("call_reject", { callId: currentCallId });
   }
+  playCallEndedSound();
   closeCallUI();
 }
 
 function endCall(){
-  if(currentCallId && currentCallPeerId){
-    socket.emit("call_end", { callId: currentCallId, to: currentCallPeerId });
+  stopRingtone();
+  clearCallNotification();
+  if(currentCallId){
+    socket.emit("call_end", { callId: currentCallId });
   }
+  playCallEndedSound();
   closeCallUI();
 }
 
-function handleCallAnswered({ callId, answer }){
+async function handleCallAnswered({ callId, answer }){
   if(callId !== currentCallId || !peerConnection) return;
-  peerConnection.setRemoteDescription(new RTCSessionDescription(answer));
+  stopRingtone();
+  try{
+    await peerConnection.setRemoteDescription(new RTCSessionDescription(answer));
+    remoteDescriptionSet = true;
+    flushPendingIce();
+  }catch(e){}
   callActionsIncoming.classList.add("hidden");
   callActionsActive.classList.remove("hidden");
   callStatusEl.textContent = "Соединение...";
 }
 
 function handleRemoteIceCandidate({ callId, candidate }){
-  if(callId !== currentCallId || !peerConnection) return;
+  if(callId !== currentCallId) return;
+  // Кандидаты могут прийти раньше, чем будет установлено remote description
+  if(!peerConnection || !remoteDescriptionSet){
+    pendingIceCandidates.push(candidate);
+    return;
+  }
   peerConnection.addIceCandidate(new RTCIceCandidate(candidate)).catch(()=>{});
 }
 
-function handleCallRejected(){
-  alert("Собеседник отклонил звонок");
-  closeCallUI();
+function finishCallNotice(text, { sound = "ended" } = {}){
+  stopRingtone();
+  if(sound === "failed") playCallFailedSound();
+  else if(sound === "ended") playCallEndedSound();
+
+  if(callStatusEl) callStatusEl.textContent = text;
+  callActionsIncoming.classList.add("hidden");
+  callActionsActive.classList.add("hidden");
+
+  if(callCloseTimer) clearTimeout(callCloseTimer);
+  callCloseTimer = setTimeout(() => {
+    callCloseTimer = null;
+    closeCallUI();
+  }, 1700);
 }
 
-function handleCallEnded(){
-  closeCallUI();
+function handleCallRejected(){
+  if(!currentCallId) return;
+  finishCallNotice("Звонок отклонён");
+}
+
+function handleCallEnded({ callId, reason } = {}){
+  if(!currentCallId) return;
+  if(callId && callId !== currentCallId) return;
+
+  clearCallNotification();
+
+  if(!isCaller && reason === "cancelled"){
+    if(document.hidden){
+      showDesktopNotification({
+        title: "Пропущенный звонок",
+        body: callNameEl.textContent || "",
+        icon: "/icon.svg",
+        tag: "call:" + (currentCallId || "missed"),
+      });
+    }
+    finishCallNotice("Пропущенный звонок");
+    return;
+  }
+
+  finishCallNotice(reason === "disconnected" ? "Связь потеряна" : "Звонок завершён");
+}
+
+function handleCallCancelled({ callId, reason } = {}){
+  if(!currentCallId) return;
+  if(callId && callId !== currentCallId) return;
+  clearCallNotification();
+
+  if(reason === "answered_elsewhere"){
+    finishCallNotice("Звонок принят на другом устройстве");
+  }else if(reason === "rejected_elsewhere"){
+    finishCallNotice("Звонок отклонён");
+  }else{
+    if(reason === "timeout" && document.hidden){
+      showDesktopNotification({
+        title: "Пропущенный звонок",
+        body: callNameEl.textContent || "",
+        icon: "/icon.svg",
+        tag: "call:" + (currentCallId || "missed"),
+      });
+    }
+    finishCallNotice("Пропущенный звонок");
+  }
+}
+
+function handleCallTimeout(){
+  if(!currentCallId) return;
+  finishCallNotice("Нет ответа");
+}
+
+function handleCallBusy({ reason } = {}){
+  if(!currentCallId) return;
+  finishCallNotice(reason || "Пользователь занят");
+}
+
+function handleCallFailed({ reason } = {}){
+  if(!currentCallId) return;
+  finishCallNotice(reason ? "Не удалось позвонить: " + reason : "Не удалось позвонить", { sound: "failed" });
+}
+
+function clearCallNotification(){
+  if(callNotification){
+    try{ callNotification.close(); }catch(e){}
+    callNotification = null;
+  }
 }
 
 function showCallUI(user, type, statusText){
+  if(callCloseTimer){ clearTimeout(callCloseTimer); callCloseTimer = null; }
   currentCallType = type;
   callStatusEl.dataset.type = type;
   setAvatarBg(callAvatarEl, user);
@@ -2374,8 +2607,9 @@ function showCallUI(user, type, statusText){
 }
 
 function closeCallUI(){
-  ringtoneAudio.pause();
-  ringtoneAudio.currentTime = 0;
+  stopRingtone();
+  clearCallNotification();
+  if(callCloseTimer){ clearTimeout(callCloseTimer); callCloseTimer = null; }
 
   if(peerConnection){
     peerConnection.close();
@@ -2391,6 +2625,11 @@ function closeCallUI(){
   currentCallId = null;
   currentCallPeerId = null;
   pendingIncomingOffer = null;
+  pendingIceCandidates = [];
+  remoteDescriptionSet = false;
+  connectedSoundPlayed = false;
+  iceSendEnabled = false;
+  outgoingIceQueue = [];
   isCaller = false;
   isMuted = false;
 
