@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Messenger</title>
 <link rel="icon" href="/icon.svg" type="image/svg+xml">
-<link rel="stylesheet" href="style.css?v=11">
+<link rel="stylesheet" href="style.css?v=12">
 </head>
 <body>
 
@@ -81,6 +81,9 @@
       <button class="icon-btn" id="newGroupBtn" title="Создать группу" aria-label="Создать группу">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M17 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9.5" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75"/></svg>
       </button>
+      <button class="icon-btn" id="botsBtn" title="Мои боты" aria-label="Мои боты">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 17l6-6-6-6"/><path d="M12 19h8"/></svg>
+      </button>
       <button class="icon-btn hidden" id="adminBtn" title="Администрирование" aria-label="Администрирование">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
       </button>
@@ -102,7 +105,7 @@
       <div class="icon">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
       </div>
-      <div>Выберите чат, найдите пользователя или создайте группу, чтобы начать общение</div>
+      <div>Выберите чат, найдите пользователя, создайте группу или бота, чтобы начать общение</div>
     </div>
   </div>
 </div>
@@ -214,6 +217,53 @@
         </div>
         <button type="submit" class="danger-btn" id="deleteAccountBtn">Удалить аккаунт навсегда</button>
         <div class="auth-error" id="deleteAccountError"></div>
+      </form>
+    </div>
+  </div>
+</div>
+
+<!-- ============ BOTS MODAL ============ -->
+<div class="modal-overlay hidden" id="botsModal">
+  <div class="modal-card wide bots-modal-card">
+    <div class="modal-header">
+      <h2>Мои боты</h2>
+      <button class="modal-close" id="closeBotsBtn" aria-label="Закрыть">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6L6 18M6 6l12 12"/></svg>
+      </button>
+    </div>
+    <div class="modal-body bots-body">
+      <div class="bots-list-wrap">
+        <button class="bots-new-btn" id="newBotBtn">+ Новый бот</button>
+        <div class="bots-list" id="botsList">
+          <div class="sessions-empty">Загрузка...</div>
+        </div>
+      </div>
+
+      <form id="botForm" class="bot-form">
+        <div class="bot-form-grid">
+          <input type="text" id="botName" placeholder="Имя бота" maxlength="60" autocomplete="off">
+          <select id="botLanguage"></select>
+        </div>
+        <input type="text" id="botDescription" placeholder="Описание (необязательно)" maxlength="300" autocomplete="off">
+        <textarea id="botSource" class="code-editor" spellcheck="false" autocapitalize="off" autocomplete="off" wrap="off"></textarea>
+        <div class="bot-form-foot">
+          <label class="bot-enabled-row">
+            <input type="checkbox" id="botEnabled">
+            <span>Бот включён</span>
+          </label>
+          <span class="bot-lang-note" id="botLangNote"></span>
+        </div>
+        <p class="hint">
+          Отправленное сообщение — одна строка в <b>stdin</b>. Каждая строка из <b>stdout</b> появится в чате,
+          строки из <b>stderr</b> показываются как ошибки. Код выполняется на сервере, поэтому запускайте только свой код.
+        </p>
+        <div class="bot-actions">
+          <button type="submit" class="auth-btn" id="saveBotBtn">Сохранить</button>
+          <button type="button" class="bot-secondary-btn" id="restartBotBtn">Перезапустить</button>
+          <button type="button" class="bot-danger-btn" id="deleteBotBtn">Удалить</button>
+        </div>
+        <div class="auth-error" id="botError"></div>
+        <div class="auth-success" id="botSuccess"></div>
       </form>
     </div>
   </div>
@@ -334,6 +384,6 @@
 </div>
 
 <script src="/socket.io/socket.io.js"></script>
-<script src="app.js?v=11"></script>
+<script src="app.js?v=12"></script>
 </body>
 </html>

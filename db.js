@@ -124,6 +124,15 @@ addColumnIfMissing("users", "reset_token", "TEXT");
 addColumnIfMissing("users", "reset_token_expiry", "INTEGER");
 addColumnIfMissing("users", "is_admin", "INTEGER DEFAULT 0");
 
+/* Боты: отдельные «пользователи», которыми управляет владелец */
+addColumnIfMissing("users", "is_bot", "INTEGER DEFAULT 0");
+addColumnIfMissing("users", "bot_owner_id", "INTEGER");
+addColumnIfMissing("users", "bot_language", "TEXT");
+addColumnIfMissing("users", "bot_source", "TEXT");
+addColumnIfMissing("users", "bot_description", "TEXT");
+addColumnIfMissing("users", "bot_enabled", "INTEGER DEFAULT 1");
+addColumnIfMissing("users", "bot_updated_at", "INTEGER");
+
 addColumnIfMissing("messages", "type", "TEXT DEFAULT 'text'");
 addColumnIfMissing("messages", "media_url", "TEXT");
 addColumnIfMissing("messages", "media_name", "TEXT");
@@ -133,9 +142,11 @@ addColumnIfMissing("messages", "deleted_for_receiver", "INTEGER DEFAULT 0");
 addColumnIfMissing("messages", "edited", "INTEGER DEFAULT 0");
 addColumnIfMissing("messages", "reply_to", "INTEGER");
 addColumnIfMissing("messages", "group_id", "INTEGER");
+addColumnIfMissing("messages", "bot_error", "INTEGER DEFAULT 0");
 
 addColumnIfMissing("sessions", "impersonated_by", "INTEGER");
 
 db.exec("CREATE INDEX IF NOT EXISTS idx_messages_group ON messages(group_id, created_at)");
+db.exec("CREATE INDEX IF NOT EXISTS idx_users_bot_owner ON users(bot_owner_id)");
 
 module.exports = db;

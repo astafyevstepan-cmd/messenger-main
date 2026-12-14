@@ -60,6 +60,7 @@ let audioCtx = null;
 let ringTimer = null;
 let ringKind = null;
 let callNotification = null;
+let lastMessageSoundAt = 0;
 
 function soundEnabled(){
   return localStorage.getItem(SOUND_PREF_KEY) !== "0";
@@ -120,6 +121,10 @@ function playTone(freq, duration, opts = {}){
 }
 
 function playMessageSound(){
+  // Не «засыпаем» звуками, если бот или собеседник пишет очередью
+  const now = Date.now();
+  if(now - lastMessageSoundAt < 500) return;
+  lastMessageSoundAt = now;
   playTone(784, 0.11, { volume: 0.06 });
   playTone(1174.66, 0.16, { volume: 0.045, delay: 0.075 });
 }
@@ -280,6 +285,7 @@ const ICONS = {
   tablet: `<rect x="4" y="2" width="16" height="20" rx="2"/><path d="M12 18h.01"/>`,
   message: `<path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>`,
   file: `<path d="M13 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><path d="M13 2v7h7"/>`,
+  terminal: `<path d="M4 17l6-6-6-6"/><path d="M12 19h8"/>`,
   ban: `<circle cx="12" cy="12" r="9"/><path d="M5.6 5.6l12.8 12.8"/>`,
 };
 
@@ -539,6 +545,31 @@ function updateImpersonationBar(user){
 }
 
 /* ===================== SOCKET.IO ===================== */
+// Боты могут выдавать десятки строк в секунду — не дёргаем сервер и не
+// перерисовываем чат на каждую строку, а обновляем интерфейс пакетно.
+let botReloadTimer = null;
+let botRenderTimer = null;
+const pendingBotRenderKeys = new Set();
+
+function scheduleBotConversationsReload(){
+  if(botReloadTimer) return;
+  botReloadTimer = setTimeout(()=>{
+    botReloadTimer = null;
+    loadConversations();
+  }, 500);
+}
+
+function scheduleBotRender(key){
+  pendingBotRenderKeys.add(key);
+  if(botRenderTimer) return;
+  botRenderTimer = setTimeout(()=>{
+    botRenderTimer = null;
+    const keys = [...pendingBotRenderKeys];
+    pendingBotRenderKeys.clear();
+    keys.forEach(k => { if(activeChatKey === k) renderMessages(k); });
+  }, 100);
+}
+
 function connectSocket(){
   socket = io({ auth: { token: getToken() } });
 
@@ -562,7 +593,8 @@ function connectSocket(){
     const isIncoming = msg.from !== currentUser.id;
 
     if(activeChatKey === key){
-      renderMessages(key);
+      if(msg.isBot) scheduleBotRender(key);
+      else renderMessages(key);
       // Чат открыт и виден — сразу отмечаем прочитанным
       if(isIncoming && !document.hidden){
         if(msg.groupId) socket.emit("mark_group_read", { groupId: msg.groupId });
@@ -572,11 +604,13 @@ function connectSocket(){
         updateTitleUnread();
       }
     }
-    loadConversations();
+    if(msg.isBot) scheduleBotConversationsReload();
+    else loadConversations();
 
     if(isIncoming){
       playMessageSound();
-      if(document.hidden || activeChatKey !== key) notifyNewMessage(msg);
+      // У ботов могут быть сотни строк вывода — рабочий стол не спамим
+      if(!msg.isBot && (document.hidden || activeChatKey !== key)) notifyNewMessage(msg);
     }
   });
 
@@ -726,7 +760,7 @@ function closeChatView(){
   chatWindowEl.innerHTML = `
     <div class="empty-state">
       <div class="icon">${icon("message")}</div>
-      <div>Выберите чат или создайте группу, чтобы начать общение</div>
+      <div>Выберите чат, найдите пользователя, создайте группу или бота, чтобы начать общение</div>
     </div>`;
 }
 
@@ -759,7 +793,7 @@ function renderChatList(){
     const avatarDiv = document.createElement("div");
     avatarDiv.className = "avatar";
     setAvatarBg(avatarDiv, c);
-    if(c.type === "user" && c.online){
+    if(c.type === "user" && c.online && !c.isBot){
       const dot = document.createElement("span");
       dot.className = "status-dot";
       avatarDiv.appendChild(dot);
@@ -769,6 +803,13 @@ function renderChatList(){
       badge.className = "group-badge";
       badge.innerHTML = icon("users");
       badge.title = "Группа";
+      avatarDiv.appendChild(badge);
+    }
+    if(c.isBot){
+      const badge = document.createElement("span");
+      badge.className = "bot-badge";
+      badge.innerHTML = icon("terminal");
+      badge.title = "Бот";
       avatarDiv.appendChild(badge);
     }
 
@@ -844,6 +885,7 @@ async function openChat(conv){
   replyingTo = null;
 
   const isGroup = type === "group";
+  const isBot = !isGroup && !!conv.isBot;
 
   chatWindowEl.innerHTML = `
     <div class="chat-header">
@@ -851,13 +893,15 @@ async function openChat(conv){
       <div class="avatar" style="width:40px;height:40px;font-size:15px;" id="headerAvatar"></div>
       <div class="header-info">
         <div class="name">${escapeHtml(conv.displayName || "")}</div>
-        <div class="status" id="headerStatus">${isGroup ? "Группа" : "..."}</div>
+        <div class="status${isBot ? " bot" : ""}" id="headerStatus">${isGroup ? "Группа" : isBot ? "Бот" : "..."}</div>
       </div>
       <div class="header-actions">
         ${isGroup
           ? `<button class="icon-btn" id="groupInfoBtn" title="Информация о группе" aria-label="Информация о группе">${icon("info")}</button>`
-          : `<button class="icon-btn" id="audioCallBtn" title="Аудиозвонок" aria-label="Аудиозвонок">${icon("phone")}</button>
-             <button class="icon-btn" id="videoCallBtn" title="Видеозвонок" aria-label="Видеозвонок">${icon("video")}</button>`}
+          : isBot
+            ? `<button class="icon-btn" id="botEditBtn" title="Настроить бота" aria-label="Настроить бота">${icon("terminal")}</button>`
+            : `<button class="icon-btn" id="audioCallBtn" title="Аудиозвонок" aria-label="Аудиозвонок">${icon("phone")}</button>
+               <button class="icon-btn" id="videoCallBtn" title="Видеозвонок" aria-label="Видеозвонок">${icon("video")}</button>`}
       </div>
     </div>
     <div class="messages" id="messages"></div>
@@ -872,32 +916,39 @@ async function openChat(conv){
       <button class="cancel-reply" id="cancelReplyBtn" title="Отменить ответ" aria-label="Отменить ответ">${icon("x")}</button>
     </div>
     <div class="input-area">
-      <label class="attach-btn" title="Прикрепить файл (любой формат)">
+      ${isBot ? "" : `<label class="attach-btn" title="Прикрепить файл (любой формат)">
         ${icon("paperclip")}
         <input type="file" id="attachFileInput" hidden>
-      </label>
-      <input type="text" id="msgInput" placeholder="Написать сообщение...">
+      </label>`}
+      <input type="text" id="msgInput" placeholder="${isBot ? "Введите строку в stdin бота..." : "Написать сообщение..."}">
       <button class="send-btn" id="sendBtn" title="Отправить" aria-label="Отправить">${icon("send")}</button>
     </div>
   `;
 
   setAvatarBg(document.getElementById("headerAvatar"), conv);
+  if(isBot) updateBotHeader();
 
   const input = document.getElementById("msgInput");
   document.getElementById("sendBtn").onclick = sendMessage;
   input.addEventListener("keydown", e=>{ if(e.key==="Enter") sendMessage(); });
-  input.addEventListener("input", ()=>{
-    if(!socket) return;
-    if(isGroupChat()) socket.emit("typing", { groupId: activeChat.id });
-    else socket.emit("typing", { to: activeChat.id });
-  });
+  if(!isBot){
+    input.addEventListener("input", ()=>{
+      if(!socket) return;
+      if(isGroupChat()) socket.emit("typing", { groupId: activeChat.id });
+      else socket.emit("typing", { to: activeChat.id });
+    });
+  }
   input.focus();
 
-  document.getElementById("attachFileInput").addEventListener("change", handleAttachFile);
+  if(!isBot){
+    document.getElementById("attachFileInput").addEventListener("change", handleAttachFile);
+  }
   document.getElementById("cancelReplyBtn").onclick = cancelReply;
 
   if(isGroup){
     document.getElementById("groupInfoBtn").onclick = openGroupInfo;
+  } else if(isBot){
+    document.getElementById("botEditBtn").onclick = () => openBotsModal(activeChat.id);
   } else {
     document.getElementById("audioCallBtn").onclick = () => startCall("audio");
     document.getElementById("videoCallBtn").onclick = () => startCall("video");
@@ -923,17 +974,23 @@ async function openChat(conv){
       renderMessages(activeChatKey);
     }catch(e){ console.error(e); }
   } else {
-    try{
-      const st = await apiFetch("/api/online/"+conv.id);
-      if(activeChatKey !== chatKey("user", conv.id)) return;
-      updateHeaderStatus(st.online);
-    }catch(e){}
+    if(isBot){
+      updateBotHeader();
+    } else {
+      try{
+        const st = await apiFetch("/api/online/"+conv.id);
+        if(activeChatKey !== chatKey("user", conv.id)) return;
+        updateHeaderStatus(st.online);
+      }catch(e){}
+    }
 
     try{
       const msgs = await apiFetch("/api/messages/"+conv.id);
       if(activeChatKey !== chatKey("user", conv.id)) return;
       messagesCache[activeChatKey] = msgs;
       renderMessages(activeChatKey);
+      const messagesEl = document.getElementById("messages");
+      if(messagesEl && isBot) messagesEl.classList.add("bot-chat");
     }catch(e){ console.error(e); }
   }
 
@@ -1023,6 +1080,7 @@ function renderMessages(key){
     const isOut = m.from===currentUser.id;
     const bubbleClasses = ["bubble", isOut?"out":"in"];
     if(m.deleted) bubbleClasses.push("deleted");
+    if(m.botError) bubbleClasses.push("bot-error");
 
     let inner = "";
     if(m.deleted){
@@ -1701,6 +1759,323 @@ document.addEventListener("visibilitychange", () => {
     loadConversations();
   }
 });
+
+/* ===================== BOTS ===================== */
+const botsModal = document.getElementById("botsModal");
+const botsListEl = document.getElementById("botsList");
+const botForm = document.getElementById("botForm");
+const botNameInput = document.getElementById("botName");
+const botDescriptionInput = document.getElementById("botDescription");
+const botLanguageSelect = document.getElementById("botLanguage");
+const botSourceInput = document.getElementById("botSource");
+const botEnabledInput = document.getElementById("botEnabled");
+const botErrorEl = document.getElementById("botError");
+const botSuccessEl = document.getElementById("botSuccess");
+const botLangNoteEl = document.getElementById("botLangNote");
+const saveBotBtn = document.getElementById("saveBotBtn");
+const restartBotBtn = document.getElementById("restartBotBtn");
+const deleteBotBtn = document.getElementById("deleteBotBtn");
+
+const BOT_LANGUAGE_NAMES = {
+  javascript: "JavaScript",
+  python: "Python 3",
+  java: "Java",
+  c: "C",
+  cpp: "C++",
+  csharp: "C#",
+  bash: "Bash",
+  ruby: "Ruby",
+  php: "PHP",
+};
+
+let myBots = [];
+let botLanguages = [];
+let editingBotId = null;
+let botSourceDirty = false;
+
+function botLanguageLabel(id){
+  const known = botLanguages.find(l => l.id === id);
+  return (known && known.label) || BOT_LANGUAGE_NAMES[id] || id || "неизвестный язык";
+}
+
+function updateBotHeader(){
+  if(!activeChat || !activeChat.isBot) return;
+  const el = document.getElementById("headerStatus");
+  if(el){
+    el.textContent = "Бот · " + botLanguageLabel(activeChat.botLanguage);
+    el.classList.add("bot");
+  }
+}
+
+function updateBotLangNote(){
+  if(!botLangNoteEl) return;
+  const lang = botLanguages.find(l => l.id === botLanguageSelect.value);
+  if(!lang){
+    botLangNoteEl.textContent = "";
+    return;
+  }
+  botLangNoteEl.textContent = lang.available ? "Язык доступен на сервере" : "Язык не установлен на сервере";
+  botLangNoteEl.classList.toggle("unavailable", !lang.available);
+}
+
+function renderBotLanguageOptions(selected){
+  botLanguageSelect.innerHTML = "";
+  if(!botLanguages.length){
+    const opt = document.createElement("option");
+    opt.value = "";
+    opt.textContent = "Языки недоступны";
+    botLanguageSelect.appendChild(opt);
+    botLanguageSelect.disabled = true;
+    updateBotLangNote();
+    return;
+  }
+  botLanguageSelect.disabled = false;
+  botLanguages.forEach(lang => {
+    const opt = document.createElement("option");
+    opt.value = lang.id;
+    opt.textContent = lang.label + (lang.available ? "" : " (не установлен)");
+    botLanguageSelect.appendChild(opt);
+  });
+  if(selected) botLanguageSelect.value = selected;
+  updateBotLangNote();
+}
+
+function renderBotsList(){
+  botsListEl.innerHTML = "";
+  if(!myBots.length){
+    botsListEl.innerHTML = `<div class="sessions-empty">У вас пока нет ботов</div>`;
+    return;
+  }
+  myBots.forEach(bot => {
+    const item = document.createElement("button");
+    item.type = "button";
+    item.className = "bot-item" + (bot.id === editingBotId ? " active" : "");
+    item.innerHTML = `
+      <span class="bot-item-dot" style="background:${escapeHtml(bot.color || "#4a9eff")}"></span>
+      <span class="bot-item-info">
+        <span class="bot-item-name">${escapeHtml(bot.name)}</span>
+        <span class="bot-item-meta">${escapeHtml(botLanguageLabel(bot.language))}${bot.enabled ? "" : " · выключен"}</span>
+      </span>`;
+    item.onclick = () => selectBot(bot.id);
+    botsListEl.appendChild(item);
+  });
+}
+
+async function loadBotLanguages(){
+  try{
+    botLanguages = await apiFetch("/api/bots/languages");
+  }catch(e){
+    botLanguages = [];
+    botErrorEl.textContent = e.message;
+  }
+  renderBotLanguageOptions(botLanguageSelect.value);
+}
+
+async function loadMyBots(){
+  try{
+    myBots = await apiFetch("/api/bots");
+  }catch(e){
+    myBots = [];
+    botErrorEl.textContent = e.message;
+  }
+  renderBotsList();
+}
+
+function startNewBot(){
+  editingBotId = null;
+  botNameInput.value = "";
+  botDescriptionInput.value = "";
+  botEnabledInput.checked = true;
+  const first = botLanguages.find(l => l.available) || botLanguages[0];
+  renderBotLanguageOptions(first ? first.id : "");
+  botSourceInput.value = first ? first.example : "";
+  botSourceDirty = false;
+  if(saveBotBtn) saveBotBtn.textContent = "Создать";
+  if(restartBotBtn) restartBotBtn.disabled = true;
+  if(deleteBotBtn) deleteBotBtn.disabled = true;
+  botErrorEl.textContent = "";
+  botSuccessEl.textContent = "";
+  renderBotsList();
+  updateBotLangNote();
+  if(botNameInput) botNameInput.focus();
+}
+
+function selectBot(id){
+  const bot = myBots.find(b => b.id === id);
+  if(!bot){
+    startNewBot();
+    return;
+  }
+  editingBotId = bot.id;
+  botNameInput.value = bot.name || "";
+  botDescriptionInput.value = bot.description || "";
+  renderBotLanguageOptions(bot.language);
+  if(bot.language && !botLanguages.some(l => l.id === bot.language)){
+    const opt = document.createElement("option");
+    opt.value = bot.language;
+    opt.textContent = botLanguageLabel(bot.language) + " (не установлен)";
+    botLanguageSelect.appendChild(opt);
+    botLanguageSelect.value = bot.language;
+  }
+  botSourceInput.value = bot.source || "";
+  botEnabledInput.checked = !!bot.enabled;
+  botSourceDirty = false;
+  if(saveBotBtn) saveBotBtn.textContent = "Сохранить";
+  if(restartBotBtn) restartBotBtn.disabled = false;
+  if(deleteBotBtn) deleteBotBtn.disabled = false;
+  botErrorEl.textContent = "";
+  botSuccessEl.textContent = "";
+  renderBotsList();
+  updateBotLangNote();
+}
+
+async function openBotsModal(botId){
+  if(!botsModal) return;
+  botErrorEl.textContent = "";
+  botSuccessEl.textContent = "";
+  botsModal.classList.remove("hidden");
+  await Promise.all([loadBotLanguages(), loadMyBots()]);
+  if(botId){
+    selectBot(botId);
+  }else if(myBots.length){
+    selectBot(myBots[0].id);
+  }else{
+    startNewBot();
+  }
+}
+
+document.getElementById("botsBtn").onclick = () => openBotsModal();
+document.getElementById("closeBotsBtn").onclick = () => botsModal.classList.add("hidden");
+botsModal.addEventListener("click", e => { if(e.target === botsModal) botsModal.classList.add("hidden"); });
+document.getElementById("newBotBtn").onclick = startNewBot;
+
+botSourceInput.addEventListener("input", () => { botSourceDirty = true; });
+botLanguageSelect.addEventListener("change", () => {
+  const lang = botLanguages.find(l => l.id === botLanguageSelect.value);
+  if(lang && lang.available && !botSourceDirty) botSourceInput.value = lang.example;
+  updateBotLangNote();
+});
+botSourceInput.addEventListener("keydown", e => {
+  if(e.key === "Tab"){
+    e.preventDefault();
+    const start = botSourceInput.selectionStart;
+    const end = botSourceInput.selectionEnd;
+    botSourceInput.value =
+      botSourceInput.value.slice(0, start) + "  " + botSourceInput.value.slice(end);
+    botSourceInput.selectionStart = botSourceInput.selectionEnd = start + 2;
+    botSourceDirty = true;
+  }
+});
+
+botForm.addEventListener("submit", async e => {
+  e.preventDefault();
+  botErrorEl.textContent = "";
+  botSuccessEl.textContent = "";
+
+  const payload = {
+    name: botNameInput.value.trim(),
+    description: botDescriptionInput.value.trim(),
+    language: botLanguageSelect.value,
+    source: botSourceInput.value,
+    enabled: botEnabledInput.checked,
+  };
+
+  if(!payload.name){
+    botErrorEl.textContent = "Введите имя бота";
+    return;
+  }
+  if(!payload.language){
+    botErrorEl.textContent = "Выберите язык программирования";
+    return;
+  }
+
+  const wasNew = !editingBotId;
+  saveBotBtn.disabled = true;
+  saveBotBtn.textContent = "Сохранение...";
+
+  try{
+    const bot = editingBotId
+      ? await apiFetch("/api/bots/" + editingBotId, { method: "PUT", body: JSON.stringify(payload) })
+      : await apiFetch("/api/bots", { method: "POST", body: JSON.stringify(payload) });
+
+    editingBotId = bot.id;
+    await loadMyBots();
+    selectBot(bot.id);
+
+    await loadConversations();
+    if(!searchMode) renderChatList();
+
+    if(activeChat && activeChat.isBot && activeChat.id === bot.id){
+      activeChat.botLanguage = bot.language;
+      activeChat.displayName = bot.name;
+      updateBotHeader();
+      const nameEl = document.querySelector(".chat-header .name");
+      if(nameEl) nameEl.textContent = bot.name;
+    }
+
+    if(wasNew){
+      const conv = conversations.find(c => c.type === "user" && c.id === bot.id);
+      if(conv){
+        botsModal.classList.add("hidden");
+        openChat(conv);
+      }
+    }else{
+      botSuccessEl.textContent = "Сохранено. Следующее сообщение запустит бота с новым кодом.";
+    }
+  }catch(err){
+    botErrorEl.textContent = err.message;
+  }finally{
+    saveBotBtn.disabled = false;
+    saveBotBtn.textContent = editingBotId ? "Сохранить" : "Создать";
+  }
+});
+
+restartBotBtn.onclick = async () => {
+  if(!editingBotId) return;
+  botErrorEl.textContent = "";
+  botSuccessEl.textContent = "";
+  try{
+    await apiFetch("/api/bots/" + editingBotId + "/restart", { method: "POST" });
+    botSuccessEl.textContent = "Процесс остановлен. Следующее сообщение запустит бота заново.";
+  }catch(e){
+    botErrorEl.textContent = e.message;
+  }
+};
+
+deleteBotBtn.onclick = async () => {
+  if(!editingBotId) return;
+  const bot = myBots.find(b => b.id === editingBotId);
+  const name = bot ? bot.name : "бота";
+  if(!confirm("Удалить бота «" + name + "»? Вся переписка с ним будет удалена.")) return;
+
+  const removedId = editingBotId;
+  botErrorEl.textContent = "";
+  botSuccessEl.textContent = "";
+  try{
+    await apiFetch("/api/bots/" + removedId, { method: "DELETE" });
+  }catch(e){
+    botErrorEl.textContent = e.message;
+    return;
+  }
+
+  editingBotId = null;
+  await loadMyBots();
+  startNewBot();
+
+  if(activeChat && activeChat.isBot && activeChat.id === removedId){
+    activeChat = null;
+    activeChatKey = null;
+    messagesCache = {};
+    chatWindowEl.innerHTML = `
+      <div class="empty-state">
+        <div class="icon">${icon("terminal")}</div>
+        <div>Бот удалён. Выберите другой чат или создайте нового бота.</div>
+      </div>`;
+  }
+
+  await loadConversations();
+  if(!searchMode) renderChatList();
+};
 
 document.getElementById("avatarFileInput").addEventListener("change", async e => {
   const file = e.target.files[0];

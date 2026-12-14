@@ -1,0 +1,12 @@
+node_modules
+npm-debug.log
+.env
+.git
+.gitignore
+messenger.db
+messenger.db-wal
+messenger.db-shm
+server.log
+*.log
+public/uploads
+.tmp-*

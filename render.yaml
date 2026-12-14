@@ -19,6 +19,9 @@ services:
     envVars:
       - key: NODE_VERSION
         value: "22"
+      # Боты: 1 — включены, 0 — полностью выключены.
+      - key: BOTS_ENABLED
+        value: "1"
       - key: JWT_SECRET
         generateValue: true
       # Временный каталог: на free-плане данные не сохраняются между деплоями.
