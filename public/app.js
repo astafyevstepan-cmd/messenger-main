@@ -8,6 +8,11 @@ let messagesCache = {};     // chatKey -> массив сообщений
 let typingTimeout = null;
 let pendingAttachment = null; // { file, previewUrl, type }
 let replyingTo = null; // сообщение, на которое отвечаем (из messagesCache)
+let pinnedMessage = null;
+const drafts = {}; // chatKey -> черновик
+let activeForwardMessage = null;
+let recording = null;
+let recordingChunks = [];
 const onlineUsers = new Set(); // id пользователей, которые сейчас в сети
 
 function chatKey(type, id){
@@ -287,12 +292,76 @@ const ICONS = {
   file: `<path d="M13 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><path d="M13 2v7h7"/>`,
   terminal: `<path d="M4 17l6-6-6-6"/><path d="M12 19h8"/>`,
   ban: `<circle cx="12" cy="12" r="9"/><path d="M5.6 5.6l12.8 12.8"/>`,
+  search: `<circle cx="11" cy="11" r="7"/><path d="M20 20l-3.6-3.6"/>`,
+  pin: `<path d="M9 4h6l-1 5 3 3v1.5H7V12l3-3z"/><path d="M12 13.5V20"/>`,
+  forward: `<path d="M14 6l6 6-6 6"/><path d="M20 12H9a5 5 0 0 0-5 5"/>`,
+  poll: `<path d="M5 20V10M12 20V4M19 20v-7"/>`,
+  more: `<circle cx="5" cy="12" r="1.5" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.5" fill="currentColor" stroke="none"/><circle cx="19" cy="12" r="1.5" fill="currentColor" stroke="none"/>`,
+  checkDouble: `<path d="M1.5 12.5 6 17 15.5 7M10.5 15.5 12 17 21.5 7"/>`,
+  heart: `<path d="M12 20.5S3.5 15 3.5 8.8A4.8 4.8 0 0 1 12 5.7a4.8 4.8 0 0 1 8.5 3.1c0 6.2-8.5 11.7-8.5 11.7z"/>`,
+  thumb: `<path d="M7 10v10H4a1 1 0 0 1-1-1v-8a1 1 0 0 1 1-1h3z"/><path d="M7 10l4-7a2 2 0 0 1 2 2v4h4.5a2 2 0 0 1 2 2.4l-1.2 6A2 2 0 0 1 16.3 20H7"/>`,
+  laugh: `<circle cx="12" cy="12" r="9"/><path d="M7.5 14.5c1 1.8 2.5 2.7 4.5 2.7s3.5-.9 4.5-2.7z"/><path d="M8 9.5h.01M16 9.5h.01"/>`,
+  wow: `<circle cx="12" cy="12" r="9"/><circle cx="9" cy="10" r=".8" fill="currentColor" stroke="none"/><circle cx="15" cy="10" r=".8" fill="currentColor" stroke="none"/><ellipse cx="12" cy="15" rx="2" ry="2.5"/>`,
+  sad: `<circle cx="12" cy="12" r="9"/><path d="M7 16c1-1.5 2.6-2.3 5-2.3s4 .8 5 2.3"/><path d="M8 9.5h.01M16 9.5h.01"/>`,
+  fire: `<path d="M12 21c4 0 6.5-2.5 6.5-6 0-2.6-1.6-4.7-3.2-6.4-.8 1.6-1.9 2.5-3 2.8.4-3-1.2-5.3-3-6.9.2 2.8-1.8 4.5-3.2 6.6A7 7 0 0 0 4.5 15c0 3.5 3 6 7.5 6z"/><path d="M12 21c-1.8 0-3-1.3-3-3 0-1.4.8-2.5 1.7-3.5.3 1 1 1.7 1.8 2 .1-1.4 1-2.6 1.8-3.4.2 1.3.7 2.2 1.3 3 .3.5.4 1.3.4 1.9 0 1.7-1.2 3-3 3z"/>`,
+  copy: `<rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1"/>`,
 };
 
 function icon(name, cls){
   const body = ICONS[name];
   if(!body) return "";
   return `<svg class="ic${cls ? " " + cls : ""}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${body}</svg>`;
+}
+
+const REACTIONS = [
+  { key: "like", icon: "thumb", label: "Нравится" },
+  { key: "love", icon: "heart", label: "Любовь" },
+  { key: "laugh", icon: "laugh", label: "Смешно" },
+  { key: "wow", icon: "wow", label: "Удивление" },
+  { key: "sad", icon: "sad", label: "Грустно" },
+  { key: "fire", icon: "fire", label: "Огонь" },
+];
+
+function reactionIcon(key){
+  const item = REACTIONS.find(r => r.key === key);
+  return item ? icon(item.icon) : "";
+}
+
+const CHAT_PREFS_KEY = "messengerChatPrefs";
+let chatPrefs = { pinned: [], muted: [] };
+try{
+  const saved = JSON.parse(localStorage.getItem(CHAT_PREFS_KEY) || "{}");
+  chatPrefs = {
+    pinned: Array.isArray(saved.pinned) ? saved.pinned : [],
+    muted: Array.isArray(saved.muted) ? saved.muted : [],
+  };
+}catch(e){}
+
+function saveChatPrefs(){
+  localStorage.setItem(CHAT_PREFS_KEY, JSON.stringify(chatPrefs));
+}
+function isChatPinned(key){ return chatPrefs.pinned.includes(key); }
+function isChatMuted(key){ return chatPrefs.muted.includes(key); }
+function toggleChatPref(kind, key){
+  const list = chatPrefs[kind];
+  const index = list.indexOf(key);
+  if(index === -1) list.push(key); else list.splice(index, 1);
+  saveChatPrefs();
+  renderChatList();
+}
+
+let toastTimer = null;
+function showToast(text){
+  let el = document.getElementById("toast");
+  if(!el){
+    el = document.createElement("div");
+    el.id = "toast";
+    document.body.appendChild(el);
+  }
+  el.textContent = text;
+  el.classList.add("visible");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(()=> el.classList.remove("visible"), 2600);
 }
 
 /* ===================== HELPERS ===================== */
@@ -307,6 +376,31 @@ function escapeHtml(str){
 function fmtTime(ts){
   const d = new Date(ts);
   return d.getHours().toString().padStart(2,"0")+":"+d.getMinutes().toString().padStart(2,"0");
+}
+function fmtDay(ts){
+  const d = new Date(ts);
+  const now = new Date();
+  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  const day = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+  if(day === today) return "Сегодня";
+  if(day === today - 86400000) return "Вчера";
+  return d.toLocaleDateString("ru-RU", { day: "numeric", month: "long" });
+}
+function formatMessageText(text){
+  let html = escapeHtml(String(text || ""));
+  html = html.replace(/(https?:\/\/[^\s<]+)/g, url =>
+    `<a href="${url}" target="_blank" rel="noopener noreferrer">${url}</a>`);
+  html = html.replace(/\*\*([\s\S]+?)\*\*/g, "<b>$1</b>");
+  html = html.replace(/`([^`]+)`/g, "<code>$1</code>");
+  html = html.replace(/__([\s\S]+?)__/g, "<i>$1</i>");
+  html = html.replace(/\|\|([\s\S]+?)\|\|/g, '<span class="spoiler" onclick="this.classList.toggle(\'open\')">$1</span>');
+  html = html.replace(/(^|[\s(])(@[A-Za-z0-9_]{3,20})/g, '$1<span class="mention">$2</span>');
+  return html;
+}
+function autoGrowInput(el){
+  if(!el) return;
+  el.style.height = "auto";
+  el.style.height = Math.min(el.scrollHeight, 132) + "px";
 }
 function getToken(){
   return localStorage.getItem("token");
@@ -608,9 +702,9 @@ function connectSocket(){
     else loadConversations();
 
     if(isIncoming){
-      playMessageSound();
+      if(!isChatMuted(key)) playMessageSound();
       // У ботов могут быть сотни строк вывода — рабочий стол не спамим
-      if(!msg.isBot && (document.hidden || activeChatKey !== key)) notifyNewMessage(msg);
+      if(!msg.isBot && !isChatMuted(key) && (document.hidden || activeChatKey !== key)) notifyNewMessage(msg);
     }
   });
 
@@ -653,6 +747,41 @@ function connectSocket(){
     }
     if(activeChatKey) renderMessages(activeChatKey);
     loadConversations();
+  });
+
+  socket.on("message_updated", msg => {
+    if(!msg || !msg.id) return;
+    for(const key in messagesCache){
+      const index = messagesCache[key].findIndex(m => m.id === msg.id);
+      if(index !== -1){
+        messagesCache[key][index] = msg;
+        break;
+      }
+    }
+    if(activeChatKey) renderMessages(activeChatKey);
+  });
+
+  socket.on("messages_read", ({ by }) => {
+    if(!by) return;
+    const key = chatKey("user", by);
+    const list = messagesCache[key];
+    if(!list) return;
+    list.forEach(m => {
+      if(m.from === currentUser.id) m.read = true;
+    });
+    if(activeChatKey === key) renderMessages(key);
+  });
+
+  socket.on("pin_changed", payload => {
+    if(!activeChat || !payload) return;
+    const isThisChat = payload.groupId
+      ? (activeChat.type === "group" && payload.groupId === activeChat.id)
+      : (activeChat.type === "user" && Array.isArray(payload.userIds) && payload.userIds.includes(activeChat.id));
+    if(isThisChat) loadPinnedMessage();
+  });
+
+  socket.on("toast", ({ text }) => {
+    if(text) showToast(text);
   });
 
   socket.on("error_message", ({ error }) => {
@@ -730,7 +859,9 @@ async function loadConversations(){
       key: chatKey("group", g.id),
     }));
 
-    conversations = userConvs.concat(groupConvs).sort((a,b)=>(b.lastTime||0)-(a.lastTime||0));
+    conversations = userConvs.concat(groupConvs).sort((a,b)=>
+      (Number(isChatPinned(b.key)) - Number(isChatPinned(a.key))) || ((b.lastTime||0)-(a.lastTime||0))
+    );
 
     // Синхронизируем активную беседу с обновлёнными данными (имя, аватар, участники)
     if(activeChatKey){
@@ -817,12 +948,12 @@ function renderChatList(){
     infoDiv.className = "chat-info";
     infoDiv.innerHTML = `
       <div class="row1">
-        <span class="name">${escapeHtml(c.displayName)}</span>
+        <span class="name">${isChatPinned(c.key) ? `<span class="chat-pin">${icon("pin")}</span>` : ""}${escapeHtml(c.displayName)}</span>
         <span class="time">${c.lastTime ? fmtTime(c.lastTime) : ""}</span>
       </div>
       <div class="row2">
         <span class="last-msg">${c.lastText ? escapeHtml(c.lastText) : ""}</span>
-        ${c.unread && c.key !== activeChatKey ? `<span class="unread-badge">${c.unread}</span>` : ""}
+        ${c.unread && c.key !== activeChatKey ? `<span class="unread-badge${isChatMuted(c.key) ? " muted" : ""}">${c.unread}</span>` : ""}
       </div>
     `;
 
@@ -877,6 +1008,10 @@ async function doSearch(q){
 const chatWindowEl = document.getElementById("chatWindow");
 
 async function openChat(conv){
+  if(activeChatKey){
+    const oldInput = document.getElementById("msgInput");
+    if(oldInput) drafts[activeChatKey] = oldInput.value;
+  }
   const type = conv.type || "user";
   activeChatKey = chatKey(type, conv.id);
   activeChat = Object.assign({}, conv, { type, key: activeChatKey });
@@ -896,13 +1031,23 @@ async function openChat(conv){
         <div class="status${isBot ? " bot" : ""}" id="headerStatus">${isGroup ? "Группа" : isBot ? "Бот" : "..."}</div>
       </div>
       <div class="header-actions">
+        <button class="icon-btn" id="chatSearchBtn" title="Поиск в чате" aria-label="Поиск в чате">${icon("search")}</button>
         ${isGroup
           ? `<button class="icon-btn" id="groupInfoBtn" title="Информация о группе" aria-label="Информация о группе">${icon("info")}</button>`
           : isBot
             ? `<button class="icon-btn" id="botEditBtn" title="Настроить бота" aria-label="Настроить бота">${icon("terminal")}</button>`
             : `<button class="icon-btn" id="audioCallBtn" title="Аудиозвонок" aria-label="Аудиозвонок">${icon("phone")}</button>
                <button class="icon-btn" id="videoCallBtn" title="Видеозвонок" aria-label="Видеозвонок">${icon("video")}</button>`}
+        <button class="icon-btn" id="chatMoreBtn" title="Настройки чата" aria-label="Настройки чата">${icon("more")}</button>
       </div>
+    </div>
+    <div class="pin-bar hidden" id="pinBar">
+      <span class="pin-bar-icon">${icon("pin")}</span>
+      <button class="pin-bar-body" id="pinBarOpen" title="Перейти к сообщению">
+        <span class="pin-bar-title" id="pinBarTitle">Закреплённое сообщение</span>
+        <span class="pin-bar-text" id="pinBarText"></span>
+      </button>
+      <button class="pin-bar-close" id="unpinBtn" title="Открепить" aria-label="Открепить">${icon("x")}</button>
     </div>
     <div class="messages" id="messages"></div>
     <div class="typing-indicator" id="typingIndicator" style="opacity:0;"></div>
@@ -915,35 +1060,58 @@ async function openChat(conv){
       </div>
       <button class="cancel-reply" id="cancelReplyBtn" title="Отменить ответ" aria-label="Отменить ответ">${icon("x")}</button>
     </div>
+    <div class="recording-bar hidden" id="recordingBar">
+      <span class="recording-dot"></span>
+      <span class="recording-label">Запись голосового</span>
+      <span class="recording-time" id="recordingTime">0:00</span>
+      <button type="button" class="recording-stop" id="recordingStopBtn">Отправить</button>
+    </div>
     <div class="input-area">
       ${isBot ? "" : `<label class="attach-btn" title="Прикрепить файл (любой формат)">
         ${icon("paperclip")}
         <input type="file" id="attachFileInput" hidden>
-      </label>`}
-      <input type="text" id="msgInput" placeholder="${isBot ? "Введите строку в stdin бота..." : "Написать сообщение..."}">
+      </label>
+      <button type="button" class="tool-btn" id="pollBtn" title="Создать опрос" aria-label="Создать опрос">${icon("poll")}</button>`}
+      <textarea id="msgInput" rows="1" placeholder="${isBot ? "Введите строку в stdin бота..." : "Написать сообщение..."}"></textarea>
+      ${isBot ? "" : `<button type="button" class="tool-btn mic-btn" id="micBtn" title="Голосовое сообщение" aria-label="Голосовое сообщение">${icon("mic")}</button>`}
       <button class="send-btn" id="sendBtn" title="Отправить" aria-label="Отправить">${icon("send")}</button>
     </div>
   `;
 
   setAvatarBg(document.getElementById("headerAvatar"), conv);
   if(isBot) updateBotHeader();
+  pinnedMessage = null;
 
   const input = document.getElementById("msgInput");
+  input.value = drafts[activeChatKey] || "";
+  autoGrowInput(input);
   document.getElementById("sendBtn").onclick = sendMessage;
-  input.addEventListener("keydown", e=>{ if(e.key==="Enter") sendMessage(); });
-  if(!isBot){
-    input.addEventListener("input", ()=>{
-      if(!socket) return;
-      if(isGroupChat()) socket.emit("typing", { groupId: activeChat.id });
-      else socket.emit("typing", { to: activeChat.id });
-    });
-  }
+  input.addEventListener("keydown", e=>{
+    if(e.key === "Enter" && !e.shiftKey){
+      e.preventDefault();
+      sendMessage();
+    }
+  });
+  input.addEventListener("input", ()=>{
+    drafts[activeChatKey] = input.value;
+    autoGrowInput(input);
+    if(!socket || isBot) return;
+    if(isGroupChat()) socket.emit("typing", { groupId: activeChat.id });
+    else socket.emit("typing", { to: activeChat.id });
+  });
   input.focus();
 
   if(!isBot){
     document.getElementById("attachFileInput").addEventListener("change", handleAttachFile);
+    document.getElementById("pollBtn").onclick = openPollModal;
+    document.getElementById("micBtn").onclick = toggleVoiceRecording;
+    const stopRecBtn = document.getElementById("recordingStopBtn");
+    if(stopRecBtn) stopRecBtn.onclick = stopVoiceRecording;
   }
   document.getElementById("cancelReplyBtn").onclick = cancelReply;
+  document.getElementById("chatSearchBtn").onclick = openChatSearch;
+  document.getElementById("chatMoreBtn").onclick = openChatOptions;
+  document.getElementById("unpinBtn").onclick = unpinCurrent;
 
   if(isGroup){
     document.getElementById("groupInfoBtn").onclick = openGroupInfo;
@@ -996,6 +1164,13 @@ async function openChat(conv){
 
   renderChatList();
   loadConversations();
+  loadPinnedMessage();
+
+  // Открытый чат считается прочитанным, даже если новых событий не было
+  if(socket){
+    if(isGroup) socket.emit("mark_group_read", { groupId: activeChat.id });
+    else socket.emit("mark_read", { from: activeChat.id });
+  }
 }
 
 function updateHeaderStatus(online){
@@ -1076,11 +1251,21 @@ function renderMessages(key){
   if(!container) return;
   const isGroup = key.indexOf("g:") === 0;
   const msgs = messagesCache[key] || [];
+  let lastDay = "";
+
   container.innerHTML = msgs.map((m, i) => {
     const isOut = m.from===currentUser.id;
     const bubbleClasses = ["bubble", isOut?"out":"in"];
     if(m.deleted) bubbleClasses.push("deleted");
     if(m.botError) bubbleClasses.push("bot-error");
+    if(pinnedMessage && pinnedMessage.id === m.id) bubbleClasses.push("pinned-msg");
+
+    const day = fmtDay(m.createdAt);
+    let separator = "";
+    if(day !== lastDay){
+      separator = `<div class="day-separator"><span>${escapeHtml(day)}</span></div>`;
+      lastDay = day;
+    }
 
     let inner = "";
     if(m.deleted){
@@ -1092,31 +1277,100 @@ function renderMessages(key){
           inner += `<span class="sender-name">${escapeHtml(m.fromName || "Участник")}</span>`;
         }
       }
+      if(m.forwardedName){
+        inner += `<span class="forwarded-label">${icon("forward")}<span>Переслано от ${escapeHtml(m.forwardedName)}</span></span>`;
+      }
       inner += renderReplyQuote(m.replyTo);
       inner += renderMediaContent(m);
-      if(m.text) inner += escapeHtml(m.text);
+      if(m.text && !m.poll) inner += `<span class="msg-text">${formatMessageText(m.text)}</span>`;
+      if(m.poll) inner += renderPoll(m);
+      if(m.markup) inner += renderInlineKeyboard(m);
+      if(m.reactions) inner += renderReactionChips(m);
     }
 
     const actions = (!m.deleted) ? `
       <div class="msg-actions">
+        <button class="msg-action-btn" onclick="toggleReactionPicker(event, ${m.id})" title="Реакция" aria-label="Реакция">${icon("heart")}</button>
         <button class="msg-action-btn" onclick="startReply(${m.id})" title="Ответить" aria-label="Ответить">${icon("reply")}</button>
+        <button class="msg-action-btn" onclick="forwardMessage(${m.id})" title="Переслать" aria-label="Переслать">${icon("forward")}</button>
+        <button class="msg-action-btn" onclick="pinMessage(${m.id})" title="Закрепить" aria-label="Закрепить">${icon("pin")}</button>
         ${isOut && m.type === "text" ? `<button class="msg-action-btn" onclick="editMessage(${m.id})" title="Редактировать" aria-label="Редактировать">${icon("edit")}</button>` : ""}
         <button class="msg-action-btn" onclick="deleteMessage(${m.id}, false)" title="Удалить у себя" aria-label="Удалить у себя">${icon("trash")}</button>
         ${isOut ? `<button class="msg-action-btn danger" onclick="deleteMessage(${m.id}, true)" title="Удалить у всех" aria-label="Удалить у всех">${icon("trash")}</button>` : ""}
       </div>
     ` : "";
 
+    let ticks = "";
+    if(isOut && !isGroup && !m.deleted){
+      ticks = `<span class="msg-ticks${m.read ? " read" : ""}" title="${m.read ? "Прочитано" : "Отправлено"}">${icon(m.read ? "checkDouble" : "check")}</span>`;
+    }
+
     return `
+      ${separator}
       <div class="msg-row ${isOut?'out':'in'}" data-id="${m.id}" ondblclick="startReply(${m.id})">
         ${actions}
         <div class="${bubbleClasses.join(' ')}">
           ${inner}
-          <span class="meta">${m.edited ? '<span class="edited-tag">изменено</span>' : ''} ${fmtTime(m.createdAt)}</span>
+          <span class="meta">${m.edited ? '<span class="edited-tag">изменено</span>' : ''} ${fmtTime(m.createdAt)}${ticks}</span>
         </div>
       </div>
     `;
   }).join("");
+
+  container.querySelectorAll(".bot-btn[data-cb]").forEach(btn => {
+    btn.addEventListener("click", () => pressBotButton(btn.getAttribute("data-msg-id"), btn.getAttribute("data-cb")));
+  });
+
   container.scrollTop = container.scrollHeight;
+}
+
+function renderReactionChips(m){
+  const reactions = m.reactions || {};
+  const chips = REACTIONS.map(r => {
+    const users = Array.isArray(reactions[r.key]) ? reactions[r.key] : [];
+    if(!users.length) return "";
+    const active = users.includes(currentUser.id);
+    return `<button class="reaction-chip${active ? " active" : ""}" onclick="reactToMessage(${m.id}, '${r.key}')" title="${escapeHtml(r.label)}">
+      ${reactionIcon(r.key)}<span>${users.length}</span>
+    </button>`;
+  }).join("");
+  return chips ? `<div class="msg-reactions">${chips}</div>` : "";
+}
+
+function renderPoll(m){
+  const poll = m.poll;
+  const options = Array.isArray(poll.options) ? poll.options : [];
+  const total = options.reduce((sum, o) => sum + (Array.isArray(o.voters) ? o.voters.length : 0), 0);
+  const myVotes = options.map((o, idx) => (Array.isArray(o.voters) && o.voters.includes(currentUser.id) ? idx : -1)).filter(i => i >= 0);
+  const rows = options.map((o, idx) => {
+    const count = Array.isArray(o.voters) ? o.voters.length : 0;
+    const percent = total ? Math.round((count / total) * 100) : 0;
+    const voted = myVotes.includes(idx);
+    return `<button type="button" class="poll-option${voted ? " voted" : ""}" onclick="votePoll(${m.id}, ${idx})">
+      <span class="poll-fill" style="width:${percent}%"></span>
+      <span class="poll-option-text">${escapeHtml(o.text)}${voted ? ` ${icon("check")}` : ""}</span>
+      <span class="poll-option-count">${count}</span>
+    </button>`;
+  }).join("");
+  return `<div class="poll">
+    <div class="poll-question">${escapeHtml(poll.question)}</div>
+    <div class="poll-options-list">${rows}</div>
+    <div class="poll-foot">${poll.multi ? "Несколько ответов · " : ""}Голосов: ${total}</div>
+  </div>`;
+}
+
+function renderInlineKeyboard(m){
+  const rows = (m.markup && Array.isArray(m.markup.inline_keyboard)) ? m.markup.inline_keyboard : [];
+  if(!rows.length) return "";
+  const html = rows.map(row =>
+    `<div class="bot-kb-row">${row.map(btn => {
+      if(btn.url){
+        return `<a class="bot-btn" href="${escapeHtml(btn.url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(btn.text)}</a>`;
+      }
+      return `<button type="button" class="bot-btn" data-msg-id="${m.id}" data-cb="${escapeHtml(btn.callback_data || "")}">${escapeHtml(btn.text)}</button>`;
+    }).join("")}</div>`
+  ).join("");
+  return `<div class="bot-keyboard">${html}</div>`;
 }
 
 /* ===================== REPLY ===================== */
@@ -1227,6 +1481,8 @@ async function sendMessage(){
       cancelAttachment();
       cancelReply();
       input.value = "";
+      drafts[activeChatKey] = "";
+      autoGrowInput(input);
     }catch(err){
       alert("Ошибка загрузки файла: " + err.message);
     }finally{
@@ -1244,6 +1500,8 @@ async function sendMessage(){
   }, isGroupChat() ? { groupId: activeChat.id } : { to: activeChat.id }));
   playMessageSentSound();
   input.value = "";
+  drafts[activeChatKey] = "";
+  autoGrowInput(input);
   cancelReply();
 }
 
@@ -1293,6 +1551,490 @@ window.cancelAttachment = cancelAttachment;
 window.startReply = startReply;
 window.cancelReply = cancelReply;
 window.scrollToMessage = scrollToMessage;
+
+/* ===================== РЕАКЦИИ ===================== */
+let reactionPickerEl = null;
+
+function closeReactionPicker(){
+  if(reactionPickerEl){
+    reactionPickerEl.remove();
+    reactionPickerEl = null;
+  }
+}
+
+function toggleReactionPicker(event, messageId){
+  if(event) event.stopPropagation();
+  if(reactionPickerEl && reactionPickerEl.dataset.messageId === String(messageId)){
+    closeReactionPicker();
+    return;
+  }
+  closeReactionPicker();
+
+  const picker = document.createElement("div");
+  picker.className = "reaction-picker";
+  picker.dataset.messageId = String(messageId);
+  picker.innerHTML = REACTIONS.map(r =>
+    `<button type="button" class="reaction-pick-btn" title="${escapeHtml(r.label)}" data-key="${r.key}">${reactionIcon(r.key)}</button>`
+  ).join("");
+  picker.querySelectorAll("button[data-key]").forEach(btn => {
+    btn.onclick = () => reactToMessage(messageId, btn.dataset.key);
+  });
+
+  const rect = event && event.currentTarget ? event.currentTarget.getBoundingClientRect() : null;
+  document.body.appendChild(picker);
+  if(rect){
+    const left = Math.min(window.innerWidth - picker.offsetWidth - 8, Math.max(8, rect.left - 40));
+    let top = rect.top - picker.offsetHeight - 8;
+    if(top < 8) top = rect.bottom + 8;
+    picker.style.left = left + "px";
+    picker.style.top = top + "px";
+  }
+  reactionPickerEl = picker;
+}
+
+document.addEventListener("click", e => {
+  if(reactionPickerEl && !reactionPickerEl.contains(e.target)) closeReactionPicker();
+});
+
+async function reactToMessage(messageId, reaction){
+  closeReactionPicker();
+  try{
+    const data = await apiFetch(`/api/messages/${messageId}/react`, {
+      method: "POST",
+      body: JSON.stringify({ reaction }),
+    });
+    const msg = findMessageById(messageId);
+    if(msg && data.reactions){
+      msg.reactions = data.reactions;
+      if(activeChatKey) renderMessages(activeChatKey);
+    }
+  }catch(err){
+    showToast(err.message);
+  }
+}
+
+/* ===================== ОПРОСЫ ===================== */
+const pollModal = document.getElementById("pollModal");
+const pollForm = document.getElementById("pollForm");
+const pollOptionsEl = document.getElementById("pollOptions");
+const pollQuestionInput = document.getElementById("pollQuestion");
+const pollMultiInput = document.getElementById("pollMulti");
+const pollErrorEl = document.getElementById("pollError");
+
+function addPollOptionRow(value){
+  if(!pollOptionsEl) return;
+  if(pollOptionsEl.children.length >= 10) return;
+  const row = document.createElement("div");
+  row.className = "poll-option-row";
+  row.innerHTML = `<input type="text" placeholder="Вариант ответа" maxlength="80" value="${escapeHtml(value || "")}">
+    <button type="button" class="poll-remove-option" aria-label="Убрать вариант">${icon("x")}</button>`;
+  row.querySelector("button").onclick = () => {
+    if(pollOptionsEl.children.length <= 2){
+      showToast("Нужно минимум два варианта");
+      return;
+    }
+    row.remove();
+  };
+  pollOptionsEl.appendChild(row);
+}
+
+function openPollModal(){
+  if(!pollModal || !activeChat) return;
+  pollForm.reset();
+  pollErrorEl.textContent = "";
+  pollOptionsEl.innerHTML = "";
+  addPollOptionRow("");
+  addPollOptionRow("");
+  pollModal.classList.remove("hidden");
+  pollQuestionInput.focus();
+}
+
+if(document.getElementById("addPollOptionBtn")){
+  document.getElementById("addPollOptionBtn").onclick = () => addPollOptionRow("");
+}
+if(document.getElementById("closePollBtn")){
+  document.getElementById("closePollBtn").onclick = () => pollModal.classList.add("hidden");
+}
+if(pollModal){
+  pollModal.addEventListener("click", e => { if(e.target === pollModal) pollModal.classList.add("hidden"); });
+}
+if(pollForm){
+  pollForm.addEventListener("submit", async e => {
+    e.preventDefault();
+    pollErrorEl.textContent = "";
+    const question = pollQuestionInput.value.trim();
+    const options = [...pollOptionsEl.querySelectorAll("input")].map(i => i.value.trim()).filter(Boolean);
+    if(!question){
+      pollErrorEl.textContent = "Введите вопрос";
+      return;
+    }
+    if(options.length < 2){
+      pollErrorEl.textContent = "Нужно минимум два варианта";
+      return;
+    }
+    if(!activeChat) return;
+
+    const btn = document.getElementById("createPollBtn");
+    btn.disabled = true;
+    try{
+      const payload = Object.assign(
+        { question, options, multi: pollMultiInput.checked },
+        isGroupChat() ? { groupId: activeChat.id } : { to: activeChat.id }
+      );
+      await apiFetch("/api/polls", { method: "POST", body: JSON.stringify(payload) });
+      pollModal.classList.add("hidden");
+    }catch(err){
+      pollErrorEl.textContent = err.message;
+    }finally{
+      btn.disabled = false;
+    }
+  });
+}
+
+async function votePoll(messageId, optionIndex){
+  try{
+    const data = await apiFetch(`/api/messages/${messageId}/vote`, {
+      method: "POST",
+      body: JSON.stringify({ option: optionIndex }),
+    });
+    const msg = findMessageById(messageId);
+    if(msg && data.message){
+      msg.poll = data.message.poll;
+      msg.reactions = data.message.reactions || msg.reactions;
+      if(activeChatKey) renderMessages(activeChatKey);
+    }
+  }catch(err){
+    showToast(err.message);
+  }
+}
+
+/* ===================== ЗАКРЕПЛЁННЫЕ СООБЩЕНИЯ ===================== */
+function pinQuery(){
+  if(!activeChat) return "";
+  return isGroupChat()
+    ? "groupId=" + encodeURIComponent(activeChat.id)
+    : "otherId=" + encodeURIComponent(activeChat.id);
+}
+
+function renderPinBar(){
+  const bar = document.getElementById("pinBar");
+  if(!bar) return;
+  if(!pinnedMessage){
+    bar.classList.add("hidden");
+    return;
+  }
+  bar.classList.remove("hidden");
+  const title = document.getElementById("pinBarTitle");
+  const text = document.getElementById("pinBarText");
+  if(title) title.textContent = "Закреплённое сообщение";
+  if(text) text.textContent = pinnedMessage.from === currentUser.id ? "Вы: " + replyPreviewText(pinnedMessage) : replyPreviewText(pinnedMessage);
+  const openBtn = document.getElementById("pinBarOpen");
+  if(openBtn) openBtn.onclick = () => scrollToMessage(pinnedMessage.id);
+}
+
+async function loadPinnedMessage(){
+  if(!activeChat) return;
+  try{
+    const data = await apiFetch("/api/pins?" + pinQuery());
+    pinnedMessage = data.message || null;
+  }catch(e){
+    pinnedMessage = null;
+  }
+  renderPinBar();
+  if(activeChatKey) renderMessages(activeChatKey);
+}
+
+async function pinMessage(id){
+  try{
+    const data = await apiFetch("/api/pins", {
+      method: "POST",
+      body: JSON.stringify({ messageId: id }),
+    });
+    pinnedMessage = data.message || null;
+    renderPinBar();
+    if(activeChatKey) renderMessages(activeChatKey);
+    showToast("Сообщение закреплено");
+  }catch(err){
+    showToast(err.message);
+  }
+}
+
+async function unpinCurrent(){
+  if(!activeChat) return;
+  try{
+    await apiFetch("/api/pins?" + pinQuery(), { method: "DELETE" });
+    pinnedMessage = null;
+    renderPinBar();
+    if(activeChatKey) renderMessages(activeChatKey);
+  }catch(err){
+    showToast(err.message);
+  }
+}
+
+/* ===================== НАСТРОЙКИ ЧАТА ===================== */
+const chatOptionsModal = document.getElementById("chatOptionsModal");
+const chatOptionsBody = document.getElementById("chatOptionsBody");
+
+function openChatOptions(){
+  if(!chatOptionsModal || !activeChat) return;
+  const key = activeChatKey;
+  const pinned = isChatPinned(key);
+  const muted = isChatMuted(key);
+  chatOptionsBody.innerHTML = `
+    <button type="button" class="chat-option-row" id="optPin">
+      <span>${icon("pin")}<span>Закрепить чат</span></span>
+      <span class="chat-option-state">${pinned ? "Да" : "Нет"}</span>
+    </button>
+    <button type="button" class="chat-option-row" id="optMute">
+      <span>${icon("ban")}<span>Без звука и уведомлений</span></span>
+      <span class="chat-option-state">${muted ? "Да" : "Нет"}</span>
+    </button>
+    <button type="button" class="chat-option-row" id="optSearch">
+      <span>${icon("search")}<span>Поиск в чате</span></span>
+    </button>
+  `;
+  chatOptionsModal.classList.remove("hidden");
+  document.getElementById("optPin").onclick = () => {
+    toggleChatPref("pinned", key);
+    openChatOptions();
+  };
+  document.getElementById("optMute").onclick = () => {
+    toggleChatPref("muted", key);
+    openChatOptions();
+  };
+  document.getElementById("optSearch").onclick = () => {
+    chatOptionsModal.classList.add("hidden");
+    openChatSearch();
+  };
+}
+
+if(document.getElementById("closeChatOptionsBtn")){
+  document.getElementById("closeChatOptionsBtn").onclick = () => chatOptionsModal.classList.add("hidden");
+}
+if(chatOptionsModal){
+  chatOptionsModal.addEventListener("click", e => { if(e.target === chatOptionsModal) chatOptionsModal.classList.add("hidden"); });
+}
+
+/* ===================== ПОИСК В ЧАТЕ ===================== */
+const chatSearchModal = document.getElementById("chatSearchModal");
+const chatSearchInput = document.getElementById("chatSearchInput");
+const chatSearchResults = document.getElementById("chatSearchResults");
+let chatSearchTimer = null;
+
+function openChatSearch(){
+  if(!chatSearchModal || !activeChat) return;
+  chatSearchInput.value = "";
+  chatSearchResults.innerHTML = "";
+  chatSearchModal.classList.remove("hidden");
+  chatSearchInput.focus();
+}
+
+async function runChatSearch(){
+  const q = chatSearchInput.value.trim();
+  if(q.length < 2){
+    chatSearchResults.innerHTML = `<div class="sessions-empty">Введите минимум 2 символа</div>`;
+    return;
+  }
+  chatSearchResults.innerHTML = `<div class="sessions-empty">Поиск...</div>`;
+  try{
+    const rows = await apiFetch("/api/search/messages?" + pinQuery() + "&q=" + encodeURIComponent(q));
+    if(!rows.length){
+      chatSearchResults.innerHTML = `<div class="sessions-empty">Ничего не найдено</div>`;
+      return;
+    }
+    chatSearchResults.innerHTML = rows.map(m => `
+      <button type="button" class="chat-search-item" data-id="${m.id}">
+        <span class="chat-search-author">${escapeHtml(m.from === currentUser.id ? "Вы" : (m.fromName || "Участник"))}</span>
+        <span class="chat-search-text">${escapeHtml(m.text || "")}</span>
+        <span class="chat-search-time">${fmtTime(m.createdAt)}</span>
+      </button>
+    `).join("");
+    chatSearchResults.querySelectorAll(".chat-search-item").forEach(btn => {
+      btn.onclick = () => {
+        chatSearchModal.classList.add("hidden");
+        scrollToMessage(parseInt(btn.dataset.id, 10));
+      };
+    });
+  }catch(err){
+    chatSearchResults.innerHTML = `<div class="sessions-empty">${escapeHtml(err.message)}</div>`;
+  }
+}
+
+if(chatSearchInput){
+  chatSearchInput.addEventListener("input", () => {
+    clearTimeout(chatSearchTimer);
+    chatSearchTimer = setTimeout(runChatSearch, 300);
+  });
+  chatSearchInput.addEventListener("keydown", e => {
+    if(e.key === "Enter"){
+      e.preventDefault();
+      clearTimeout(chatSearchTimer);
+      runChatSearch();
+    }
+  });
+}
+if(document.getElementById("closeChatSearchBtn")){
+  document.getElementById("closeChatSearchBtn").onclick = () => chatSearchModal.classList.add("hidden");
+}
+if(chatSearchModal){
+  chatSearchModal.addEventListener("click", e => { if(e.target === chatSearchModal) chatSearchModal.classList.add("hidden"); });
+}
+
+/* ===================== ПЕРЕСЫЛКА ===================== */
+const forwardModal = document.getElementById("forwardModal");
+const forwardList = document.getElementById("forwardList");
+const forwardErrorEl = document.getElementById("forwardError");
+
+function forwardMessage(id){
+  const msg = findMessageById(id);
+  if(!msg || msg.deleted) return;
+  activeForwardMessage = msg;
+  forwardErrorEl.textContent = "";
+  const items = conversations
+    .filter(c => c.type === "group" || !c.isBot)
+    .map(c => `<button type="button" class="forward-item" data-key="${escapeHtml(c.key)}">
+      <span class="forward-item-name">${escapeHtml(c.displayName || "")}</span>
+      <span class="forward-item-type">${c.type === "group" ? "Группа" : "Личный чат"}</span>
+    </button>`).join("");
+  forwardList.innerHTML = items || `<div class="sessions-empty">Нет доступных чатов</div>`;
+  forwardList.querySelectorAll(".forward-item").forEach(btn => {
+    btn.onclick = () => doForward(btn.dataset.key);
+  });
+  forwardModal.classList.remove("hidden");
+}
+
+async function doForward(key){
+  if(!activeForwardMessage) return;
+  const conv = conversations.find(c => c.key === key);
+  if(!conv) return;
+  try{
+    const payload = conv.type === "group" ? { groupId: conv.id } : { to: conv.id };
+    await apiFetch(`/api/messages/${activeForwardMessage.id}/forward`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+    forwardModal.classList.add("hidden");
+    activeForwardMessage = null;
+    showToast("Сообщение переслано");
+  }catch(err){
+    forwardErrorEl.textContent = err.message;
+  }
+}
+
+if(document.getElementById("closeForwardBtn")){
+  document.getElementById("closeForwardBtn").onclick = () => forwardModal.classList.add("hidden");
+}
+if(forwardModal){
+  forwardModal.addEventListener("click", e => { if(e.target === forwardModal) forwardModal.classList.add("hidden"); });
+}
+
+/* ===================== КНОПКИ БОТА ===================== */
+async function pressBotButton(messageId, data){
+  try{
+    await apiFetch(`/api/messages/${messageId}/press`, {
+      method: "POST",
+      body: JSON.stringify({ data }),
+    });
+  }catch(err){
+    showToast(err.message);
+  }
+}
+
+/* ===================== ГОЛОСОВЫЕ СООБЩЕНИЯ ===================== */
+function recordingSupported(){
+  return !!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia && window.MediaRecorder);
+}
+
+async function toggleVoiceRecording(){
+  if(recording) return stopVoiceRecording();
+  if(!recordingSupported()){
+    showToast("Запись голоса не поддерживается браузером");
+    return;
+  }
+  try{
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    const mime = MediaRecorder.isTypeSupported("audio/webm") ? "audio/webm" : "";
+    const rec = mime ? new MediaRecorder(stream, { mimeType: mime }) : new MediaRecorder(stream);
+    recordingChunks = [];
+    recording = { rec, stream, startedAt: Date.now(), timer: null };
+
+    rec.ondataavailable = e => { if(e.data && e.data.size) recordingChunks.push(e.data); };
+    rec.onstop = async () => {
+      clearInterval(recording ? recording.timer : null);
+      stream.getTracks().forEach(t => t.stop());
+      const chunks = recordingChunks.slice();
+      const elapsed = Date.now() - (recording ? recording.startedAt : Date.now());
+      recording = null;
+      recordingChunks = [];
+      updateRecordingUi(false);
+      if(!chunks.length || elapsed < 500) return;
+      const blob = new Blob(chunks, { type: mime || "audio/webm" });
+      const file = new File([blob], "voice-" + Date.now() + ".webm", { type: blob.type });
+      await sendVoiceMessage(file);
+    };
+    rec.start();
+    updateRecordingUi(true);
+  }catch(err){
+    showToast("Нет доступа к микрофону: " + err.message);
+    recording = null;
+  }
+}
+
+function updateRecordingUi(active){
+  const bar = document.getElementById("recordingBar");
+  const btn = document.getElementById("micBtn");
+  if(btn){
+    btn.classList.toggle("recording", !!active);
+    btn.innerHTML = icon(active ? "micOff" : "mic");
+    btn.title = active ? "Остановить запись" : "Голосовое сообщение";
+  }
+  if(!bar) return;
+  bar.classList.toggle("hidden", !active);
+  if(active && recording){
+    const timeEl = document.getElementById("recordingTime");
+    const tick = () => {
+      if(!recording || !timeEl) return;
+      const sec = Math.floor((Date.now() - recording.startedAt) / 1000);
+      timeEl.textContent = Math.floor(sec / 60) + ":" + String(sec % 60).padStart(2, "0");
+    };
+    tick();
+    recording.timer = setInterval(tick, 500);
+  }
+}
+
+function stopVoiceRecording(){
+  if(!recording) return;
+  try{
+    recording.rec.stop();
+  }catch(e){
+    recording = null;
+    updateRecordingUi(false);
+  }
+}
+
+async function sendVoiceMessage(file){
+  if(!activeChat) return;
+  try{
+    const formData = new FormData();
+    formData.append("file", file);
+    const uploaded = await apiUpload("/api/upload/media", formData);
+    socket.emit("send_message", Object.assign({
+      type: "audio",
+      mediaUrl: uploaded.url,
+      mediaName: uploaded.name || "Голосовое сообщение",
+      text: "",
+    }, isGroupChat() ? { groupId: activeChat.id } : { to: activeChat.id }));
+    playMessageSentSound();
+  }catch(err){
+    showToast("Не удалось отправить голосовое: " + err.message);
+  }
+}
+
+window.toggleReactionPicker = toggleReactionPicker;
+window.reactToMessage = reactToMessage;
+window.votePoll = votePoll;
+window.pinMessage = pinMessage;
+window.forwardMessage = forwardMessage;
 
 /* ===================== GROUPS UI ===================== */
 const createGroupModal = document.getElementById("createGroupModal");
@@ -1769,6 +2511,11 @@ const botDescriptionInput = document.getElementById("botDescription");
 const botLanguageSelect = document.getElementById("botLanguage");
 const botSourceInput = document.getElementById("botSource");
 const botEnabledInput = document.getElementById("botEnabled");
+const botApiEnabledInput = document.getElementById("botApiEnabled");
+const botApiBox = document.getElementById("botApiBox");
+const botApiTokenEl = document.getElementById("botApiToken");
+const botApiHintEl = document.getElementById("botApiHint");
+const reissueBotTokenBtn = document.getElementById("reissueBotTokenBtn");
 const botErrorEl = document.getElementById("botError");
 const botSuccessEl = document.getElementById("botSuccess");
 const botLangNoteEl = document.getElementById("botLangNote");
@@ -1881,11 +2628,42 @@ async function loadMyBots(){
   renderBotsList();
 }
 
+function botApiBaseUrl(){
+  if(location.protocol === "file:") return "http://localhost:3000";
+  return location.origin;
+}
+
+function renderBotApiBox(bot){
+  const box = document.getElementById("botApiBox");
+  if(!box) return;
+  const enabled = !!(bot && bot.apiEnabled);
+  box.classList.toggle("hidden", !enabled);
+  if(!enabled){
+    const tokenEl = document.getElementById("botApiToken");
+    const hintEl = document.getElementById("botApiHint");
+    if(tokenEl) tokenEl.textContent = "";
+    if(hintEl) hintEl.textContent = "";
+    return;
+  }
+  const tokenEl = document.getElementById("botApiToken");
+  const hintEl = document.getElementById("botApiHint");
+  if(tokenEl) tokenEl.textContent = bot.token || "";
+  if(hintEl){
+    hintEl.innerHTML =
+      "API: <b>" + escapeHtml(botApiBaseUrl()) + "/bot&lt;TOKEN&gt;/&lt;method&gt;</b><br>" +
+      "getUpdates, sendMessage, editMessageText, deleteMessage, sendChatAction, answerCallbackQuery.<br>" +
+      "chat_id — ваш id: <b>" + currentUser.id + "</b>";
+  }
+}
+
 function startNewBot(){
   editingBotId = null;
   botNameInput.value = "";
   botDescriptionInput.value = "";
   botEnabledInput.checked = true;
+  const apiCheck = document.getElementById("botApiEnabled");
+  if(apiCheck) apiCheck.checked = false;
+  renderBotApiBox(null);
   const first = botLanguages.find(l => l.available) || botLanguages[0];
   renderBotLanguageOptions(first ? first.id : "");
   botSourceInput.value = first ? first.example : "";
@@ -1919,6 +2697,9 @@ function selectBot(id){
   }
   botSourceInput.value = bot.source || "";
   botEnabledInput.checked = !!bot.enabled;
+  const apiCheck = document.getElementById("botApiEnabled");
+  if(apiCheck) apiCheck.checked = !!bot.apiEnabled;
+  renderBotApiBox(bot);
   botSourceDirty = false;
   if(saveBotBtn) saveBotBtn.textContent = "Сохранить";
   if(restartBotBtn) restartBotBtn.disabled = false;
@@ -1978,6 +2759,7 @@ botForm.addEventListener("submit", async e => {
     language: botLanguageSelect.value,
     source: botSourceInput.value,
     enabled: botEnabledInput.checked,
+    apiEnabled: !!(document.getElementById("botApiEnabled") && document.getElementById("botApiEnabled").checked),
   };
 
   if(!payload.name){
@@ -2039,6 +2821,37 @@ restartBotBtn.onclick = async () => {
     botSuccessEl.textContent = "Процесс остановлен. Следующее сообщение запустит бота заново.";
   }catch(e){
     botErrorEl.textContent = e.message;
+  }
+};
+
+if(reissueBotTokenBtn){
+  reissueBotTokenBtn.onclick = async () => {
+    if(!editingBotId) return;
+    if(!confirm("Выпустить новый токен? Старый перестанет работать.")) return;
+    botErrorEl.textContent = "";
+    botSuccessEl.textContent = "";
+    try{
+      const data = await apiFetch("/api/bots/" + editingBotId + "/token", { method: "POST" });
+      const bot = myBots.find(b => b.id === editingBotId);
+      if(bot) bot.token = data.token;
+      const tokenEl = document.getElementById("botApiToken");
+      if(tokenEl) tokenEl.textContent = data.token;
+      botSuccessEl.textContent = "Токен обновлён.";
+    }catch(e){
+      botErrorEl.textContent = e.message;
+    }
+  };
+}
+
+window.onBotApiToggle = function(checked){
+  const box = document.getElementById("botApiBox");
+  if(!box) return;
+  if(checked){
+    const current = myBots.find(b => b.id === editingBotId);
+    box.classList.remove("hidden");
+    renderBotApiBox(Object.assign({}, current || {}, { apiEnabled: true, token: (current && current.token) || "" }));
+  }else{
+    box.classList.add("hidden");
   }
 };
 

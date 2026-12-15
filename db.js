@@ -104,6 +104,57 @@ CREATE TABLE IF NOT EXISTS sessions (
 
 CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
 CREATE INDEX IF NOT EXISTS idx_sessions_token ON sessions(token_hash);
+
+/* ---------------- Реакции, опросы, закреплённые сообщения ---------------- */
+CREATE TABLE IF NOT EXISTS message_reactions (
+  message_id INTEGER NOT NULL,
+  user_id INTEGER NOT NULL,
+  reaction TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (message_id, user_id, reaction)
+);
+
+CREATE INDEX IF NOT EXISTS idx_message_reactions_message ON message_reactions(message_id);
+
+CREATE TABLE IF NOT EXISTS polls (
+  message_id INTEGER PRIMARY KEY,
+  question TEXT NOT NULL,
+  options TEXT NOT NULL,
+  multi INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS poll_votes (
+  message_id INTEGER NOT NULL,
+  user_id INTEGER NOT NULL,
+  option_index INTEGER NOT NULL,
+  PRIMARY KEY (message_id, user_id, option_index)
+);
+
+CREATE INDEX IF NOT EXISTS idx_poll_votes_message ON poll_votes(message_id);
+
+CREATE TABLE IF NOT EXISTS pinned_messages (
+  chat_key TEXT PRIMARY KEY,
+  message_id INTEGER NOT NULL,
+  pinned_by INTEGER NOT NULL,
+  pinned_at INTEGER NOT NULL
+);
+
+/* ---------------- HTTP Bot API ---------------- */
+CREATE TABLE IF NOT EXISTS bot_updates (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  bot_id INTEGER NOT NULL,
+  payload TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_bot_updates_bot ON bot_updates(bot_id, id);
+
+CREATE TABLE IF NOT EXISTS bot_callback_queries (
+  id TEXT PRIMARY KEY,
+  bot_id INTEGER NOT NULL,
+  user_id INTEGER NOT NULL,
+  created_at INTEGER NOT NULL
+);
 `);
 
 /* ---------------- Лёгкие миграции для уже существующих баз ---------------- */
@@ -132,6 +183,8 @@ addColumnIfMissing("users", "bot_source", "TEXT");
 addColumnIfMissing("users", "bot_description", "TEXT");
 addColumnIfMissing("users", "bot_enabled", "INTEGER DEFAULT 1");
 addColumnIfMissing("users", "bot_updated_at", "INTEGER");
+addColumnIfMissing("users", "bot_token", "TEXT");
+addColumnIfMissing("users", "bot_api", "INTEGER DEFAULT 0");
 
 addColumnIfMissing("messages", "type", "TEXT DEFAULT 'text'");
 addColumnIfMissing("messages", "media_url", "TEXT");
@@ -143,10 +196,20 @@ addColumnIfMissing("messages", "edited", "INTEGER DEFAULT 0");
 addColumnIfMissing("messages", "reply_to", "INTEGER");
 addColumnIfMissing("messages", "group_id", "INTEGER");
 addColumnIfMissing("messages", "bot_error", "INTEGER DEFAULT 0");
+addColumnIfMissing("messages", "markup", "TEXT");
+addColumnIfMissing("messages", "forwarded_from", "INTEGER");
+addColumnIfMissing("messages", "forwarded_name", "TEXT");
 
 addColumnIfMissing("sessions", "impersonated_by", "INTEGER");
 
 db.exec("CREATE INDEX IF NOT EXISTS idx_messages_group ON messages(group_id, created_at)");
 db.exec("CREATE INDEX IF NOT EXISTS idx_users_bot_owner ON users(bot_owner_id)");
+db.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_users_bot_token ON users(bot_token)");
+
+/* Existing bots get a token once; new bots receive one on creation. */
+db.exec(
+  "UPDATE users SET bot_token = lower(hex(randomblob(24))) " +
+  "WHERE is_bot = 1 AND (bot_token IS NULL OR bot_token = '')"
+);
 
 module.exports = db;

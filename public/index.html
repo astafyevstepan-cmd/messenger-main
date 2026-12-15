@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Messenger</title>
 <link rel="icon" href="/icon.svg" type="image/svg+xml">
-<link rel="stylesheet" href="style.css?v=12">
+<link rel="stylesheet" href="style.css?v=13">
 </head>
 <body>
 
@@ -251,11 +251,25 @@
             <input type="checkbox" id="botEnabled">
             <span>Бот включён</span>
           </label>
+          <label class="bot-enabled-row">
+            <input type="checkbox" id="botApiEnabled" onchange="onBotApiToggle(this.checked)">
+            <span>HTTP Bot API</span>
+          </label>
           <span class="bot-lang-note" id="botLangNote"></span>
+        </div>
+        <div class="bot-api-box hidden" id="botApiBox">
+          <div class="bot-api-head">
+            <span>Токен и адрес API</span>
+            <button type="button" class="bot-secondary-btn small" id="reissueBotTokenBtn">Новый токен</button>
+          </div>
+          <code class="bot-api-token" id="botApiToken" title="Скопировать токен"></code>
+          <div class="hint" id="botApiHint"></div>
         </div>
         <p class="hint">
           Отправленное сообщение — одна строка в <b>stdin</b>. Каждая строка из <b>stdout</b> появится в чате,
           строки из <b>stderr</b> показываются как ошибки. Код выполняется на сервере, поэтому запускайте только свой код.
+          В режиме <b>HTTP Bot API</b> код не запускается: сообщения забирает внешняя программа через <b>getUpdates</b>
+          и отвечает через <b>sendMessage</b>.
         </p>
         <div class="bot-actions">
           <button type="submit" class="auth-btn" id="saveBotBtn">Сохранить</button>
@@ -322,6 +336,76 @@
   </div>
 </div>
 
+<!-- ============ POLL MODAL ============ -->
+<div class="modal-overlay hidden" id="pollModal">
+  <div class="modal-card">
+    <div class="modal-header">
+      <h2>Новый опрос</h2>
+      <button class="modal-close" id="closePollBtn" aria-label="Закрыть">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6L6 18M6 6l12 12"/></svg>
+      </button>
+    </div>
+    <div class="modal-body">
+      <form id="pollForm" class="settings-form">
+        <input type="text" id="pollQuestion" placeholder="Вопрос" maxlength="200" required>
+        <div class="poll-options" id="pollOptions"></div>
+        <button type="button" class="bot-secondary-btn" id="addPollOptionBtn">Добавить вариант</button>
+        <label class="bot-enabled-row poll-multi-row">
+          <input type="checkbox" id="pollMulti">
+          <span>Можно выбрать несколько ответов</span>
+        </label>
+        <button type="submit" class="auth-btn" id="createPollBtn">Создать опрос</button>
+        <div class="auth-error" id="pollError"></div>
+      </form>
+    </div>
+  </div>
+</div>
+
+<!-- ============ FORWARD MODAL ============ -->
+<div class="modal-overlay hidden" id="forwardModal">
+  <div class="modal-card">
+    <div class="modal-header">
+      <h2>Переслать сообщение</h2>
+      <button class="modal-close" id="closeForwardBtn" aria-label="Закрыть">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6L6 18M6 6l12 12"/></svg>
+      </button>
+    </div>
+    <div class="modal-body">
+      <div class="forward-list" id="forwardList"></div>
+      <div class="auth-error" id="forwardError"></div>
+    </div>
+  </div>
+</div>
+
+<!-- ============ IN-CHAT SEARCH MODAL ============ -->
+<div class="modal-overlay hidden" id="chatSearchModal">
+  <div class="modal-card">
+    <div class="modal-header">
+      <h2>Поиск в чате</h2>
+      <button class="modal-close" id="closeChatSearchBtn" aria-label="Закрыть">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6L6 18M6 6l12 12"/></svg>
+      </button>
+    </div>
+    <div class="modal-body">
+      <input type="text" id="chatSearchInput" class="settings-search" placeholder="Введите минимум 2 символа..." maxlength="60">
+      <div class="chat-search-results" id="chatSearchResults"></div>
+    </div>
+  </div>
+</div>
+
+<!-- ============ CHAT OPTIONS MODAL ============ -->
+<div class="modal-overlay hidden" id="chatOptionsModal">
+  <div class="modal-card">
+    <div class="modal-header">
+      <h2>Настройки чата</h2>
+      <button class="modal-close" id="closeChatOptionsBtn" aria-label="Закрыть">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6L6 18M6 6l12 12"/></svg>
+      </button>
+    </div>
+    <div class="modal-body chat-options-body" id="chatOptionsBody"></div>
+  </div>
+</div>
+
 <!-- ============ ADMIN MODAL ============ -->
 <div class="modal-overlay hidden" id="adminModal">
   <div class="modal-card wide">
@@ -384,6 +468,6 @@
 </div>
 
 <script src="/socket.io/socket.io.js"></script>
-<script src="app.js?v=12"></script>
+<script src="app.js?v=13"></script>
 </body>
 </html>

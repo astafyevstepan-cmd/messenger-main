@@ -38,6 +38,7 @@ app.use(
 
 app.use(cors({ origin: true, credentials: true }));
 app.use(express.json({ limit: "300kb" }));
+app.use(express.urlencoded({ extended: true, limit: "100kb" }));
 app.use(cookieParser());
 
 const generalLimiter = rateLimit({
@@ -128,6 +129,20 @@ function deleteUserAccount(userId) {
   const tx = db.transaction(() => {
     // Боты пользователя
     for (const botId of ownedBots) {
+      db.prepare(
+        "DELETE FROM message_reactions WHERE message_id IN (SELECT id FROM messages WHERE from_user = ? OR to_user = ?)"
+      ).run(botId, botId);
+      db.prepare(
+        "DELETE FROM poll_votes WHERE message_id IN (SELECT id FROM messages WHERE from_user = ? OR to_user = ?)"
+      ).run(botId, botId);
+      db.prepare(
+        "DELETE FROM polls WHERE message_id IN (SELECT id FROM messages WHERE from_user = ? OR to_user = ?)"
+      ).run(botId, botId);
+      db.prepare(
+        "DELETE FROM pinned_messages WHERE message_id IN (SELECT id FROM messages WHERE from_user = ? OR to_user = ?)"
+      ).run(botId, botId);
+      db.prepare("DELETE FROM bot_updates WHERE bot_id = ?").run(botId);
+      db.prepare("DELETE FROM bot_callback_queries WHERE bot_id = ?").run(botId);
       db.prepare("DELETE FROM messages WHERE from_user = ? OR to_user = ?").run(botId, botId);
       db.prepare("DELETE FROM sessions WHERE user_id = ?").run(botId);
       db.prepare("DELETE FROM users WHERE id = ?").run(botId);
@@ -137,21 +152,56 @@ function deleteUserAccount(userId) {
     const ownedGroups = db.prepare("SELECT id FROM groups WHERE created_by = ?").all(userId);
     for (const g of ownedGroups) {
       const msgIds = db.prepare("SELECT id FROM messages WHERE group_id = ?").all(g.id);
-      msgIds.forEach(m => db.prepare("DELETE FROM group_message_deletes WHERE message_id = ?").run(m.id));
+      msgIds.forEach(m => {
+        db.prepare("DELETE FROM group_message_deletes WHERE message_id = ?").run(m.id);
+        db.prepare("DELETE FROM message_reactions WHERE message_id = ?").run(m.id);
+        db.prepare("DELETE FROM poll_votes WHERE message_id = ?").run(m.id);
+        db.prepare("DELETE FROM polls WHERE message_id = ?").run(m.id);
+      });
       db.prepare("DELETE FROM messages WHERE group_id = ?").run(g.id);
+      db.prepare("DELETE FROM pinned_messages WHERE chat_key = ?").run("g:" + g.id);
       db.prepare("DELETE FROM group_members WHERE group_id = ?").run(g.id);
       db.prepare("DELETE FROM groups WHERE id = ?").run(g.id);
     }
 
     // Сообщения пользователя в чужих группах и в личных чатах
     const authored = db.prepare("SELECT id FROM messages WHERE from_user = ?").all(userId);
-    authored.forEach(m => db.prepare("DELETE FROM group_message_deletes WHERE message_id = ?").run(m.id));
+    authored.forEach(m => {
+      db.prepare("DELETE FROM group_message_deletes WHERE message_id = ?").run(m.id);
+      db.prepare("DELETE FROM message_reactions WHERE message_id = ?").run(m.id);
+      db.prepare("DELETE FROM poll_votes WHERE message_id = ?").run(m.id);
+      db.prepare("DELETE FROM polls WHERE message_id = ?").run(m.id);
+    });
+
+    db.prepare(
+      "DELETE FROM message_reactions WHERE message_id IN (SELECT id FROM messages WHERE from_user = ? OR to_user = ?)"
+    ).run(userId, userId);
+    db.prepare(
+      "DELETE FROM poll_votes WHERE message_id IN (SELECT id FROM messages WHERE from_user = ? OR to_user = ?)"
+    ).run(userId, userId);
+    db.prepare(
+      "DELETE FROM polls WHERE message_id IN (SELECT id FROM messages WHERE from_user = ? OR to_user = ?)"
+    ).run(userId, userId);
+    db.prepare(
+      "DELETE FROM pinned_messages WHERE message_id IN (SELECT id FROM messages WHERE from_user = ? OR to_user = ?)"
+    ).run(userId, userId);
+
+    const privatePinRows = db.prepare("SELECT chat_key FROM pinned_messages WHERE chat_key LIKE 'u:%'").all();
+    privatePinRows.forEach(p => {
+      const parts = p.chat_key.split(":");
+      if (parts[1] === String(userId) || parts[2] === String(userId)) {
+        db.prepare("DELETE FROM pinned_messages WHERE chat_key = ?").run(p.chat_key);
+      }
+    });
 
     db.prepare("DELETE FROM messages WHERE from_user = ? OR to_user = ?").run(userId, userId);
     db.prepare("DELETE FROM group_message_deletes WHERE user_id = ?").run(userId);
     db.prepare("DELETE FROM group_members WHERE user_id = ?").run(userId);
     db.prepare("DELETE FROM calls WHERE from_user = ? OR to_user = ?").run(userId, userId);
     db.prepare("DELETE FROM sessions WHERE user_id = ?").run(userId);
+    db.prepare("DELETE FROM message_reactions WHERE user_id = ?").run(userId);
+    db.prepare("DELETE FROM poll_votes WHERE user_id = ?").run(userId);
+    db.prepare("DELETE FROM bot_callback_queries WHERE user_id = ?").run(userId);
     db.prepare("DELETE FROM users WHERE id = ?").run(userId);
   });
   tx();
@@ -978,6 +1028,14 @@ const BOT_NAME_MAX_LENGTH = 60;
 const BOT_DESCRIPTION_MAX_LENGTH = 300;
 const BOT_MAX_PER_USER = 20;
 
+function newBotToken() {
+  let token;
+  do {
+    token = crypto.randomBytes(24).toString("hex");
+  } while (db.prepare("SELECT 1 FROM users WHERE bot_token = ?").get(token));
+  return token;
+}
+
 function botToPublic(b) {
   return {
     id: b.id,
@@ -986,6 +1044,8 @@ function botToPublic(b) {
     description: b.bot_description || "",
     language: b.bot_language,
     enabled: !!b.bot_enabled,
+    apiEnabled: !!b.bot_api,
+    token: b.bot_token || "",
     color: b.color,
     source: b.bot_source || "",
     createdAt: b.created_at,
@@ -1005,18 +1065,19 @@ function getOwnBot(userId, botId) {
  * Сохраняет сообщение от бота в чат владельца и сразу отправляет его
  * всем открытым вкладкам владельца.
  */
-function postBotMessage(bot, ownerId, text, isError) {
+function postBotMessage(bot, ownerId, text, isError, markup) {
   if (!bot) throw new Error("Бот не найден");
   let body = String(text == null ? "" : text);
   if (body.length > 2000) body = body.slice(0, 2000) + "…";
   if (!body) body = "(пустая строка)";
 
+  const markupJson = markup ? JSON.stringify(markup) : null;
   const now = Date.now();
   const info = db
     .prepare(
-      "INSERT INTO messages (from_user, to_user, text, type, created_at, read, bot_error) VALUES (?, ?, ?, 'text', ?, 0, ?)"
+      "INSERT INTO messages (from_user, to_user, text, type, created_at, read, bot_error, markup) VALUES (?, ?, ?, 'text', ?, 0, ?, ?)"
     )
-    .run(bot.id, ownerId, body, now, isError ? 1 : 0);
+    .run(bot.id, ownerId, body, now, isError ? 1 : 0, markupJson);
 
   const payload = {
     id: info.lastInsertRowid,
@@ -1037,16 +1098,17 @@ function postBotMessage(bot, ownerId, text, isError) {
     replyTo: null,
     botError: !!isError,
     isBot: true,
+    markup: markup || null,
   };
 
   emitToUser(ownerId, "new_message", payload);
   return payload;
 }
 
-function postBotMessageById(botId, ownerId, text, isError) {
+function postBotMessageById(botId, ownerId, text, isError, markup) {
   const bot = db.prepare("SELECT * FROM users WHERE id = ? AND is_bot = 1").get(botId);
   if (!bot) throw new Error("Бот удалён");
-  return postBotMessage(bot, ownerId, text, isError);
+  return postBotMessage(bot, ownerId, text, isError, markup);
 }
 
 function normalizeBotSource(value, languageId) {
@@ -1064,7 +1126,6 @@ function normalizeBotSource(value, languageId) {
 }
 
 app.get("/api/bots/languages", authMiddleware, (req, res) => {
-  if (!botEngine.enabled) return res.json([]);
   res.json(botEngine.languageList());
 });
 
@@ -1076,7 +1137,10 @@ app.get("/api/bots", authMiddleware, (req, res) => {
 });
 
 app.post("/api/bots", authMiddleware, (req, res) => {
-  if (!botEngine.enabled) return res.status(403).json({ error: "Боты отключены на сервере" });
+  const apiEnabled = !!req.body.apiEnabled;
+  if (!botEngine.enabled && !apiEnabled) {
+    return res.status(403).json({ error: "Боты отключены на сервере" });
+  }
 
   const owned = db
     .prepare("SELECT COUNT(*) AS c FROM users WHERE is_bot = 1 AND bot_owner_id = ?")
@@ -1091,8 +1155,10 @@ app.post("/api/bots", authMiddleware, (req, res) => {
     return res.status(400).json({ error: "Имя бота слишком длинное (макс. 60 символов)" });
   }
   const description = String(req.body.description || "").trim().slice(0, BOT_DESCRIPTION_MAX_LENGTH);
-  const language = String(req.body.language || "");
-  const normalized = normalizeBotSource(req.body.source, language);
+  let language = String(req.body.language || (apiEnabled ? "javascript" : ""));
+  const normalized = apiEnabled
+    ? { source: String(req.body.source || ""), label: "HTTP Bot API" }
+    : normalizeBotSource(req.body.source, language);
   if (normalized.error) return res.status(400).json({ error: normalized.error });
 
   let username;
@@ -1103,24 +1169,42 @@ app.post("/api/bots", authMiddleware, (req, res) => {
   const color = AVATAR_COLORS[Math.floor(Math.random() * AVATAR_COLORS.length)];
   const now = Date.now();
   const passwordHash = bcrypt.hashSync(uuidv4(), 4);
+  const botToken = newBotToken();
 
   const info = db
     .prepare(
       `INSERT INTO users
         (username, password_hash, display_name, color, email, created_at,
-         is_bot, bot_owner_id, bot_language, bot_source, bot_description, bot_enabled, bot_updated_at)
-       VALUES (?, ?, ?, ?, NULL, ?, 1, ?, ?, ?, ?, 1, ?)`
+         is_bot, bot_owner_id, bot_language, bot_source, bot_description, bot_enabled, bot_updated_at, bot_token, bot_api)
+       VALUES (?, ?, ?, ?, NULL, ?, 1, ?, ?, ?, ?, 1, ?, ?, ?)`
     )
-    .run(username, passwordHash, name, color, now, req.user.id, language, normalized.source, description, now);
+    .run(
+      username,
+      passwordHash,
+      name,
+      color,
+      now,
+      req.user.id,
+      language,
+      normalized.source,
+      description,
+      now,
+      botToken,
+      apiEnabled ? 1 : 0
+    );
 
   const bot = db.prepare("SELECT * FROM users WHERE id = ?").get(info.lastInsertRowid);
 
   postBotMessage(
     bot,
     req.user.id,
-    "Бот «" + name + "» создан на языке " + normalized.label + ".\n" +
-      "Отправьте сообщение — каждая строка попадёт в stdin программы, а всё, что она выведет в stdout, появится здесь.\n" +
-      "Изменить код можно в разделе «Мои боты».",
+    apiEnabled
+      ? "Бот «" + name + "» создан. Включён HTTP Bot API — токен и адрес API есть в разделе «Мои боты».\n" +
+          "Внешняя программа может забирать сообщения через getUpdates и отвечать через sendMessage.\n" +
+          "Код из редактора при этом не запускается."
+      : "Бот «" + name + "» создан на языке " + normalized.label + ".\n" +
+          "Отправьте сообщение — каждая строка попадёт в stdin программы, а всё, что она выведет в stdout, появится здесь.\n" +
+          "Изменить код можно в разделе «Мои боты».",
     false
   );
 
@@ -1156,11 +1240,25 @@ app.put("/api/bots/:id", authMiddleware, (req, res) => {
     language = String(req.body.language);
   }
 
+  const willBeApi = Object.prototype.hasOwnProperty.call(req.body, "apiEnabled")
+    ? !!req.body.apiEnabled
+    : !!bot.bot_api;
+
   if (Object.prototype.hasOwnProperty.call(req.body, "source") || language !== bot.bot_language) {
-    const normalized = normalizeBotSource(
-      Object.prototype.hasOwnProperty.call(req.body, "source") ? req.body.source : undefined,
-      language
-    );
+    let normalized;
+    if (willBeApi) {
+      normalized = {
+        source: Object.prototype.hasOwnProperty.call(req.body, "source")
+          ? String(req.body.source || "")
+          : bot.bot_source || "",
+        label: "HTTP Bot API",
+      };
+    } else {
+      normalized = normalizeBotSource(
+        Object.prototype.hasOwnProperty.call(req.body, "source") ? req.body.source : undefined,
+        language
+      );
+    }
     if (normalized.error) return res.status(400).json({ error: normalized.error });
     label = normalized.label;
     updates.push("bot_language = ?", "bot_source = ?");
@@ -1171,6 +1269,12 @@ app.put("/api/bots/:id", authMiddleware, (req, res) => {
   if (Object.prototype.hasOwnProperty.call(req.body, "enabled")) {
     updates.push("bot_enabled = ?");
     values.push(req.body.enabled ? 1 : 0);
+    restartNeeded = true;
+  }
+
+  if (Object.prototype.hasOwnProperty.call(req.body, "apiEnabled")) {
+    updates.push("bot_api = ?");
+    values.push(req.body.apiEnabled ? 1 : 0);
     restartNeeded = true;
   }
 
@@ -1193,12 +1297,34 @@ app.post("/api/bots/:id/restart", authMiddleware, (req, res) => {
   res.json({ ok: true, running: false });
 });
 
+app.post("/api/bots/:id/token", authMiddleware, (req, res) => {
+  const bot = getOwnBot(req.user.id, req.params.id);
+  if (!bot) return res.status(404).json({ error: "Бот не найден" });
+  const token = newBotToken();
+  db.prepare("UPDATE users SET bot_token = ?, bot_updated_at = ? WHERE id = ?").run(token, Date.now(), bot.id);
+  res.json({ ok: true, token });
+});
+
 app.delete("/api/bots/:id", authMiddleware, (req, res) => {
   const bot = getOwnBot(req.user.id, req.params.id);
   if (!bot) return res.status(404).json({ error: "Бот не найден" });
 
   botEngine.stop(bot.id);
   db.transaction(() => {
+    db.prepare(
+      "DELETE FROM message_reactions WHERE message_id IN (SELECT id FROM messages WHERE from_user = ? OR to_user = ?)"
+    ).run(bot.id, bot.id);
+    db.prepare(
+      "DELETE FROM poll_votes WHERE message_id IN (SELECT id FROM messages WHERE from_user = ? OR to_user = ?)"
+    ).run(bot.id, bot.id);
+    db.prepare(
+      "DELETE FROM polls WHERE message_id IN (SELECT id FROM messages WHERE from_user = ? OR to_user = ?)"
+    ).run(bot.id, bot.id);
+    db.prepare(
+      "DELETE FROM pinned_messages WHERE message_id IN (SELECT id FROM messages WHERE from_user = ? OR to_user = ?)"
+    ).run(bot.id, bot.id);
+    db.prepare("DELETE FROM bot_updates WHERE bot_id = ?").run(bot.id);
+    db.prepare("DELETE FROM bot_callback_queries WHERE bot_id = ?").run(bot.id);
     db.prepare("DELETE FROM messages WHERE from_user = ? OR to_user = ?").run(bot.id, bot.id);
     db.prepare("DELETE FROM sessions WHERE user_id = ?").run(bot.id);
     db.prepare("DELETE FROM users WHERE id = ?").run(bot.id);
@@ -1206,6 +1332,174 @@ app.delete("/api/bots/:id", authMiddleware, (req, res) => {
   botEngine.removeRuntime(bot.id);
 
   res.json({ ok: true, deletedBotId: bot.id });
+});
+
+/* ---------------- TELEGRAM-COMPATIBLE HTTP BOT API ---------------- */
+// Адрес: /bot<TOKEN>/<method>. Поддерживаются getMe, getUpdates, sendMessage,
+// editMessageText, deleteMessage, sendChatAction и answerCallbackQuery.
+// Бот пишет только владельцу: chat_id равен id владельца.
+
+async function botApiHandler(req, res, token, method) {
+  try {
+    const bot = db.prepare("SELECT * FROM users WHERE is_bot = 1 AND bot_token = ?").get(token);
+    if (!bot) return tgError(res, 401, "Unauthorized");
+
+    const name = String(method || "").toLowerCase();
+    const params = Object.assign({}, req.query || {}, req.body && typeof req.body === "object" ? req.body : {});
+
+    if (name === "getme") {
+      return res.json({
+        ok: true,
+        result: {
+          id: bot.id,
+          is_bot: true,
+          first_name: bot.display_name,
+          username: bot.username,
+        },
+      });
+    }
+
+    if (!bot.bot_api) return tgError(res, 403, "Forbidden: HTTP Bot API is disabled");
+    if (!bot.bot_enabled) return tgError(res, 403, "Forbidden: bot is disabled");
+
+    if (name === "getupdates") {
+      const offset = Math.max(0, toInt(params.offset, 0));
+      const limit = Math.max(1, Math.min(toInt(params.limit, 100), 100));
+      const timeout = Math.max(0, Math.min(toInt(params.timeout, 0), 25));
+      const deadline = Date.now() + timeout * 1000;
+
+      if (offset > 0) {
+        db.prepare("DELETE FROM bot_updates WHERE bot_id = ? AND id < ?").run(bot.id, offset);
+      }
+
+      let rows = [];
+      for (;;) {
+        rows = db
+          .prepare("SELECT * FROM bot_updates WHERE bot_id = ? AND id >= ? ORDER BY id ASC LIMIT ?")
+          .all(bot.id, offset, limit);
+        if (rows.length || Date.now() >= deadline) break;
+        await delay(350);
+      }
+
+      const result = rows.map(row => {
+        let payload = {};
+        try {
+          payload = JSON.parse(row.payload);
+        } catch (e) {
+          payload = {};
+        }
+        return Object.assign({ update_id: row.id }, payload);
+      });
+      return res.json({ ok: true, result });
+    }
+
+    if (name === "sendmessage") {
+      const ownerId = bot.bot_owner_id;
+      const chatId = toInt(params.chat_id, 0);
+      if (chatId !== ownerId) {
+        return tgError(res, 403, "Forbidden: bot can write only to its owner");
+      }
+      let text = String(params.text == null ? "" : params.text);
+      if (!text.trim()) return tgError(res, 400, "Bad Request: message text is empty");
+      if (text.length > 4000) text = text.slice(0, 4000);
+
+      let replyTo = null;
+      const replyId = toInt(params.reply_to_message_id, 0);
+      if (replyId) {
+        const target = db.prepare("SELECT * FROM messages WHERE id = ?").get(replyId);
+        if (
+          target &&
+          !target.group_id &&
+          ((target.from_user === ownerId && target.to_user === bot.id) ||
+            (target.from_user === bot.id && target.to_user === ownerId))
+        ) {
+          replyTo = target.id;
+        }
+      }
+
+      const markup = normalizeInlineKeyboard(params.reply_markup);
+      const now = Date.now();
+      const info = db
+        .prepare(
+          "INSERT INTO messages (from_user, to_user, text, type, created_at, read, markup, reply_to) " +
+            "VALUES (?, ?, ?, 'text', ?, 0, ?, ?)"
+        )
+        .run(bot.id, ownerId, text, now, markup ? JSON.stringify(markup) : null, replyTo);
+
+      const row = db.prepare("SELECT * FROM messages WHERE id = ?").get(info.lastInsertRowid);
+      const owner = db.prepare("SELECT * FROM users WHERE id = ?").get(ownerId);
+      const payload = messageToPublic(row, ownerId);
+      payload.isBot = true;
+      emitToUser(ownerId, "new_message", payload);
+      return res.json({ ok: true, result: tgMessageFromRow(row, owner) });
+    }
+
+    if (name === "editmessagetext") {
+      const messageId = toInt(params.message_id, 0);
+      const row = db.prepare("SELECT * FROM messages WHERE id = ?").get(messageId);
+      if (!row || row.from_user !== bot.id || row.to_user !== bot.bot_owner_id) {
+        return tgError(res, 404, "Not Found: message");
+      }
+      let text = String(params.text == null ? "" : params.text);
+      if (!text.trim()) return tgError(res, 400, "Bad Request: message text is empty");
+      if (text.length > 4000) text = text.slice(0, 4000);
+
+      const hasMarkup = Object.prototype.hasOwnProperty.call(params, "reply_markup");
+      const markup = hasMarkup ? normalizeInlineKeyboard(params.reply_markup) : null;
+      db.prepare("UPDATE messages SET text = ?, edited = 1, markup = ? WHERE id = ?").run(
+        text,
+        markup ? JSON.stringify(markup) : null,
+        messageId
+      );
+      const updated = db.prepare("SELECT * FROM messages WHERE id = ?").get(messageId);
+      const payload = messageToPublic(updated, bot.bot_owner_id);
+      payload.isBot = true;
+      emitToUser(bot.bot_owner_id, "message_updated", payload);
+      const owner = db.prepare("SELECT * FROM users WHERE id = ?").get(bot.bot_owner_id);
+      return res.json({ ok: true, result: tgMessageFromRow(updated, owner) });
+    }
+
+    if (name === "deletemessage") {
+      const messageId = toInt(params.message_id, 0);
+      const row = db.prepare("SELECT * FROM messages WHERE id = ?").get(messageId);
+      if (!row || row.from_user !== bot.id || row.to_user !== bot.bot_owner_id) {
+        return tgError(res, 404, "Not Found: message");
+      }
+      db.prepare("UPDATE messages SET deleted_for_everyone = 1 WHERE id = ?").run(messageId);
+      emitToUser(bot.bot_owner_id, "message_deleted", { id: messageId, mode: "everyone", deletedBy: bot.id });
+      return res.json({ ok: true, result: true });
+    }
+
+    if (name === "sendchataction") {
+      emitToUser(bot.bot_owner_id, "typing", { from: bot.id, fromName: bot.display_name });
+      return res.json({ ok: true, result: true });
+    }
+
+    if (name === "answercallbackquery") {
+      const id = String(params.callback_query_id || "");
+      const row = id ? db.prepare("SELECT * FROM bot_callback_queries WHERE id = ? AND bot_id = ?").get(id, bot.id) : null;
+      if (row) {
+        db.prepare("DELETE FROM bot_callback_queries WHERE id = ?").run(id);
+        const text = String(params.text || "").slice(0, 200);
+        if (text) emitToUser(row.user_id, "toast", { text });
+      }
+      return res.json({ ok: true, result: true });
+    }
+
+    if (name === "deletewebhook") return res.json({ ok: true, result: true });
+    if (name === "setwebhook") return tgError(res, 501, "Webhook is not supported; use getUpdates");
+
+    return tgError(res, 404, "Not Found: method " + method);
+  } catch (err) {
+    console.error("bot api error:", err);
+    return tgError(res, 500, "Internal Server Error");
+  }
+}
+
+app.use((req, res, next) => {
+  const match = req.path.match(/^\/bot([A-Za-z0-9_-]+)\/([A-Za-z0-9_]+)$/);
+  if (!match) return next();
+  botApiHandler(req, res, match[1], match[2]);
 });
 
 function buildReplyPreview(replyMsg) {
@@ -1232,6 +1526,99 @@ function buildReplyPreview(replyMsg) {
   };
 }
 
+const REACTION_KEYS = new Set(["like", "love", "laugh", "wow", "sad", "fire"]);
+
+function getMessageReactions(messageId) {
+  const rows = db
+    .prepare("SELECT reaction, user_id FROM message_reactions WHERE message_id = ? ORDER BY created_at ASC")
+    .all(messageId);
+  const result = {};
+  rows.forEach(row => {
+    if (!result[row.reaction]) result[row.reaction] = [];
+    result[row.reaction].push(row.user_id);
+  });
+  return result;
+}
+
+function getMessagePoll(messageId) {
+  const poll = db.prepare("SELECT * FROM polls WHERE message_id = ?").get(messageId);
+  if (!poll) return null;
+  let options = [];
+  try {
+    options = JSON.parse(poll.options);
+  } catch (e) {
+    options = [];
+  }
+  if (!Array.isArray(options)) options = [];
+  const votes = db
+    .prepare("SELECT user_id, option_index FROM poll_votes WHERE message_id = ? ORDER BY rowid ASC")
+    .all(messageId);
+  return {
+    question: poll.question,
+    multi: !!poll.multi,
+    options: options.map((text, index) => ({
+      text: String(text),
+      voters: votes.filter(v => v.option_index === index).map(v => v.user_id),
+    })),
+  };
+}
+
+function parseMessageMarkup(value) {
+  if (!value) return null;
+  try {
+    const parsed = typeof value === "string" ? JSON.parse(value) : value;
+    if (parsed && Array.isArray(parsed.inline_keyboard)) return parsed;
+  } catch (e) {
+    /* ignore broken markup */
+  }
+  return null;
+}
+
+function canAccessMessage(msg, userId) {
+  if (!msg) return false;
+  if (msg.group_id) return isGroupMember(msg.group_id, userId);
+  return msg.from_user === userId || msg.to_user === userId;
+}
+
+function messageChatKey(msg) {
+  if (msg.group_id) return "g:" + msg.group_id;
+  const a = Math.min(msg.from_user, msg.to_user);
+  const b = Math.max(msg.from_user, msg.to_user);
+  return "u:" + a + ":" + b;
+}
+
+function chatKeyFromQuery(userId, groupId, otherId) {
+  const gid = parseInt(groupId, 10);
+  if (gid) {
+    if (!isGroupMember(gid, userId)) return null;
+    return "g:" + gid;
+  }
+  const oid = parseInt(otherId, 10);
+  if (!oid || oid === userId) return null;
+  const a = Math.min(userId, oid);
+  const b = Math.max(userId, oid);
+  return "u:" + a + ":" + b;
+}
+
+function chatParticipantIds(msg) {
+  return msg.group_id ? groupMemberIds(msg.group_id) : [...new Set([msg.from_user, msg.to_user])];
+}
+
+function emitChatEvent(msg, event, payload) {
+  if (msg.group_id) {
+    emitToGroup(msg.group_id, event, payload);
+    return;
+  }
+  [...new Set([msg.from_user, msg.to_user])].forEach(uid => emitToUser(uid, event, payload));
+}
+
+function emitMessageUpdated(messageId) {
+  const row = db.prepare("SELECT * FROM messages WHERE id = ?").get(messageId);
+  if (!row) return;
+  const payload = messageToPublic(row, row.from_user);
+  emitChatEvent(row, "message_updated", payload);
+}
+
 function messageToPublic(r, myId) {
   const isGroup = !!r.group_id;
   let deletedForMe;
@@ -1253,29 +1640,130 @@ function messageToPublic(r, myId) {
   }
 
   let fromName = r.sender_name;
-  if (isGroup && !fromName) {
-    const author = db.prepare("SELECT display_name FROM users WHERE id = ?").get(r.from_user);
+  if (!fromName) {
+    const author = db.prepare("SELECT display_name, color, avatar_url FROM users WHERE id = ?").get(r.from_user);
     fromName = author ? author.display_name : "";
+    if (author) {
+      r.sender_color = r.sender_color || author.color;
+      r.sender_avatar = r.sender_avatar || author.avatar_url;
+    }
   }
 
+  const deleted = !!r.deleted_for_everyone;
   return {
     id: r.id,
     from: r.from_user,
     fromName: fromName || null,
+    fromColor: r.sender_color || null,
+    fromAvatar: r.sender_avatar || null,
     to: isGroup ? null : r.to_user,
     groupId: r.group_id || null,
-    text: r.deleted_for_everyone ? "Сообщение удалено" : r.text,
+    text: deleted ? "Сообщение удалено" : r.text,
     type: r.type || "text",
-    mediaUrl: r.deleted_for_everyone ? null : r.media_url,
-    mediaName: r.deleted_for_everyone ? null : r.media_name,
+    mediaUrl: deleted ? null : r.media_url,
+    mediaName: deleted ? null : r.media_name,
     createdAt: r.created_at,
     read: !!r.read,
-    deleted: !!r.deleted_for_everyone,
+    deleted,
     deletedForMe: !!deletedForMe,
     edited: !!r.edited,
     replyTo,
     botError: !!r.bot_error,
+    markup: deleted ? null : parseMessageMarkup(r.markup),
+    forwardedFrom: r.forwarded_from || null,
+    forwardedName: r.forwarded_name || null,
+    reactions: deleted ? {} : getMessageReactions(r.id),
+    poll: deleted ? null : getMessagePoll(r.id),
   };
+}
+
+/* ---------------- HTTP Bot API helpers ---------------- */
+function delay(ms) {
+  return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+function toInt(value, fallback) {
+  const n = parseInt(value, 10);
+  return Number.isFinite(n) ? n : fallback;
+}
+
+function tgUser(user) {
+  return {
+    id: user.id,
+    is_bot: !!user.is_bot,
+    first_name: user.display_name || user.username || "Пользователь",
+    username: user.username || undefined,
+  };
+}
+
+function tgMessageFromRow(row, owner) {
+  const from = db.prepare("SELECT * FROM users WHERE id = ?").get(row.from_user);
+  const ownerRow = owner || db.prepare("SELECT * FROM users WHERE id = ?").get(row.to_user);
+  const markup = parseMessageMarkup(row.markup);
+  return {
+    message_id: row.id,
+    from: tgUser(from || { id: row.from_user, display_name: "Бот" }),
+    chat: {
+      id: ownerRow ? ownerRow.id : row.to_user,
+      type: "private",
+      first_name: ownerRow ? ownerRow.display_name : "Чат",
+      username: ownerRow ? ownerRow.username : undefined,
+    },
+    date: Math.floor(row.created_at / 1000),
+    text: row.text || "",
+    ...(row.reply_to ? { reply_to_message_id: row.reply_to } : {}),
+    ...(markup ? { reply_markup: markup } : {}),
+  };
+}
+
+function queueBotUpdate(botId, payload) {
+  db.prepare("INSERT INTO bot_updates (bot_id, payload, created_at) VALUES (?, ?, ?)").run(
+    botId,
+    JSON.stringify(payload),
+    Date.now()
+  );
+}
+
+function normalizeInlineKeyboard(value) {
+  if (value === undefined || value === null || value === "") return null;
+  let parsed = value;
+  if (typeof value === "string") {
+    try {
+      parsed = JSON.parse(value);
+    } catch (e) {
+      return null;
+    }
+  }
+  if (!parsed || !Array.isArray(parsed.inline_keyboard)) return null;
+  const keyboard = parsed.inline_keyboard
+    .slice(0, 8)
+    .map(row =>
+      (Array.isArray(row) ? row : [])
+        .slice(0, 5)
+        .map(btn => {
+          if (!btn || typeof btn !== "object") return null;
+          const text = String(btn.text || "").trim().slice(0, 64);
+          if (!text) return null;
+          if (btn.url) {
+            const url = String(btn.url);
+            if (!/^https?:\/\//i.test(url)) return null;
+            return { text, url: url.slice(0, 2048) };
+          }
+          if (btn.callback_data !== undefined) {
+            const cb = String(btn.callback_data).slice(0, 64);
+            if (!cb) return null;
+            return { text, callback_data: cb };
+          }
+          return null;
+        })
+        .filter(Boolean)
+    )
+    .filter(row => row.length);
+  return keyboard.length ? { inline_keyboard: keyboard } : null;
+}
+
+function tgError(res, code, description) {
+  return res.status(code).json({ ok: false, error_code: code, description });
 }
 
 app.get("/api/messages/:otherId", authMiddleware, (req, res) => {
@@ -1296,6 +1784,9 @@ app.get("/api/messages/:otherId", authMiddleware, (req, res) => {
     req.user.id
   );
 
+  // Сообщаем отправителю, что его сообщения прочитаны (галочки в личном чате).
+  emitToUser(otherId, "messages_read", { by: req.user.id });
+
   const visible = rows.filter(r => {
     if (r.from_user === req.user.id && r.deleted_for_sender) return false;
     if (r.to_user === req.user.id && r.deleted_for_receiver) return false;
@@ -1310,7 +1801,7 @@ app.get("/api/conversations", authMiddleware, (req, res) => {
   const rows = db
     .prepare(
       `
-      SELECT u.id, u.username, u.display_name, u.color, u.avatar_url, u.is_bot, u.bot_language,
+      SELECT u.id, u.username, u.display_name, u.color, u.avatar_url, u.is_bot, u.bot_language, u.bot_api,
         (SELECT text FROM messages m2 WHERE m2.group_id IS NULL AND ((m2.from_user=u.id AND m2.to_user=@me) OR (m2.from_user=@me AND m2.to_user=u.id))
           AND NOT (m2.deleted_for_everyone OR (m2.from_user=@me AND m2.deleted_for_sender) OR (m2.to_user=@me AND m2.deleted_for_receiver))
           ORDER BY m2.created_at DESC, m2.id DESC LIMIT 1) AS last_text,
@@ -1342,6 +1833,7 @@ app.get("/api/conversations", authMiddleware, (req, res) => {
       avatarUrl: r.avatar_url,
       isBot: !!r.is_bot,
       botLanguage: r.bot_language || null,
+      apiEnabled: !!r.bot_api,
       lastText: r.last_type && r.last_type !== "text" ? mediaLabel(r.last_type) : r.last_text,
       lastTime: r.last_time,
       unread: r.unread,
@@ -1622,8 +2114,25 @@ app.delete("/api/messages/:id", authMiddleware, (req, res) => {
       if (msg.from_user !== req.user.id && role !== "owner") {
         return res.status(403).json({ error: "Удалить у всех может только автор или владелец группы" });
       }
-      db.prepare("UPDATE messages SET deleted_for_everyone = 1 WHERE id = ?").run(msgId);
+      const wasPinned = !!db.prepare("SELECT 1 FROM pinned_messages WHERE message_id = ?").get(msgId);
+      db.transaction(() => {
+        db.prepare("UPDATE messages SET deleted_for_everyone = 1 WHERE id = ?").run(msgId);
+        db.prepare("DELETE FROM message_reactions WHERE message_id = ?").run(msgId);
+        db.prepare("DELETE FROM poll_votes WHERE message_id = ?").run(msgId);
+        db.prepare("DELETE FROM polls WHERE message_id = ?").run(msgId);
+        db.prepare("DELETE FROM pinned_messages WHERE message_id = ?").run(msgId);
+      })();
       emitToGroup(groupId, "message_deleted", { id: msgId, mode, deletedBy: req.user.id, groupId });
+      if (wasPinned) {
+        chatParticipantIds(msg).forEach(uid =>
+          emitToUser(uid, "pin_changed", {
+            chatKey: "g:" + groupId,
+            groupId,
+            userIds: chatParticipantIds(msg),
+            messageId: null,
+          })
+        );
+      }
     } else {
       db.prepare("INSERT OR IGNORE INTO group_message_deletes (message_id, user_id) VALUES (?, ?)").run(
         msgId,
@@ -1644,7 +2153,25 @@ app.delete("/api/messages/:id", authMiddleware, (req, res) => {
 
   if (mode === "everyone") {
     if (!isSender) return res.status(403).json({ error: "Удалить у всех может только отправитель" });
-    db.prepare("UPDATE messages SET deleted_for_everyone = 1 WHERE id = ?").run(msgId);
+    const wasPinned = !!db.prepare("SELECT 1 FROM pinned_messages WHERE message_id = ?").get(msgId);
+    db.transaction(() => {
+      db.prepare("UPDATE messages SET deleted_for_everyone = 1 WHERE id = ?").run(msgId);
+      db.prepare("DELETE FROM message_reactions WHERE message_id = ?").run(msgId);
+      db.prepare("DELETE FROM poll_votes WHERE message_id = ?").run(msgId);
+      db.prepare("DELETE FROM polls WHERE message_id = ?").run(msgId);
+      db.prepare("DELETE FROM pinned_messages WHERE message_id = ?").run(msgId);
+    })();
+    if (wasPinned) {
+      const key = messageChatKey(msg);
+      chatParticipantIds(msg).forEach(uid =>
+        emitToUser(uid, "pin_changed", {
+          chatKey: key,
+          groupId: msg.group_id || null,
+          userIds: chatParticipantIds(msg),
+          messageId: null,
+        })
+      );
+    }
   } else {
     if (isSender) db.prepare("UPDATE messages SET deleted_for_sender = 1 WHERE id = ?").run(msgId);
     if (isReceiver) db.prepare("UPDATE messages SET deleted_for_receiver = 1 WHERE id = ?").run(msgId);
@@ -1689,6 +2216,315 @@ app.put("/api/messages/:id", authMiddleware, (req, res) => {
   }
 
   res.json({ ok: true, text: cleanText });
+});
+
+/* ---------------- ROUTES: РЕАКЦИИ, ОПРОСЫ, ЗАКРЕПЛЕНИЯ, ПЕРЕСЫЛКА, ПОИСК ---------------- */
+
+const REACTION_ALIASES = {
+  "👍": "like",
+  "❤️": "love",
+  "❤": "love",
+  "😂": "laugh",
+  "😮": "wow",
+  "😢": "sad",
+  "🔥": "fire",
+};
+
+function notifyPinChanged(msg) {
+  const payload = {
+    chatKey: messageChatKey(msg),
+    groupId: msg.group_id || null,
+    userIds: chatParticipantIds(msg),
+    messageId: msg.id,
+  };
+  chatParticipantIds(msg).forEach(uid => emitToUser(uid, "pin_changed", payload));
+}
+
+app.post("/api/messages/:id/react", authMiddleware, (req, res) => {
+  const msgId = parseInt(req.params.id, 10);
+  const raw = String(req.body.reaction || req.body.emoji || "");
+  const reaction = REACTION_ALIASES[raw] || raw;
+  if (!REACTION_KEYS.has(reaction)) return res.status(400).json({ error: "Неизвестная реакция" });
+
+  const msg = db.prepare("SELECT * FROM messages WHERE id = ?").get(msgId);
+  if (!msg) return res.status(404).json({ error: "Сообщение не найдено" });
+  if (!canAccessMessage(msg, req.user.id)) return res.status(403).json({ error: "Нет доступа к сообщению" });
+  if (msg.deleted_for_everyone) return res.status(400).json({ error: "Сообщение удалено" });
+
+  const existing = db
+    .prepare("SELECT 1 FROM message_reactions WHERE message_id = ? AND user_id = ? AND reaction = ?")
+    .get(msgId, req.user.id, reaction);
+  if (existing) {
+    db.prepare("DELETE FROM message_reactions WHERE message_id = ? AND user_id = ? AND reaction = ?").run(
+      msgId,
+      req.user.id,
+      reaction
+    );
+  } else {
+    db.prepare("INSERT INTO message_reactions (message_id, user_id, reaction, created_at) VALUES (?, ?, ?, ?)").run(
+      msgId,
+      req.user.id,
+      reaction,
+      Date.now()
+    );
+  }
+
+  emitMessageUpdated(msgId);
+  res.json({ ok: true, reactions: getMessageReactions(msgId) });
+});
+
+app.post("/api/messages/:id/vote", authMiddleware, (req, res) => {
+  const msgId = parseInt(req.params.id, 10);
+  const optionIndex = parseInt(req.body.option, 10);
+  const poll = db.prepare("SELECT * FROM polls WHERE message_id = ?").get(msgId);
+  if (!poll) return res.status(404).json({ error: "Опрос не найден" });
+
+  const msg = db.prepare("SELECT * FROM messages WHERE id = ?").get(msgId);
+  if (!msg) return res.status(404).json({ error: "Сообщение не найдено" });
+  if (!canAccessMessage(msg, req.user.id)) return res.status(403).json({ error: "Нет доступа к опросу" });
+
+  let options = [];
+  try {
+    options = JSON.parse(poll.options);
+  } catch (e) {
+    options = [];
+  }
+  if (!Array.isArray(options) || optionIndex < 0 || optionIndex >= options.length) {
+    return res.status(400).json({ error: "Нет такого варианта" });
+  }
+
+  const existing = db
+    .prepare("SELECT 1 FROM poll_votes WHERE message_id = ? AND user_id = ? AND option_index = ?")
+    .get(msgId, req.user.id, optionIndex);
+  if (existing) {
+    db.prepare("DELETE FROM poll_votes WHERE message_id = ? AND user_id = ? AND option_index = ?").run(
+      msgId,
+      req.user.id,
+      optionIndex
+    );
+  } else {
+    if (!poll.multi) {
+      db.prepare("DELETE FROM poll_votes WHERE message_id = ? AND user_id = ?").run(msgId, req.user.id);
+    }
+    db.prepare("INSERT INTO poll_votes (message_id, user_id, option_index) VALUES (?, ?, ?)").run(
+      msgId,
+      req.user.id,
+      optionIndex
+    );
+  }
+
+  emitMessageUpdated(msgId);
+  const updated = db.prepare("SELECT * FROM messages WHERE id = ?").get(msgId);
+  res.json({ ok: true, message: messageToPublic(updated, req.user.id) });
+});
+
+app.post("/api/polls", authMiddleware, (req, res) => {
+  const question = String(req.body.question || "").trim().slice(0, 200);
+  const options = Array.isArray(req.body.options)
+    ? req.body.options.map(o => String(o || "").trim().slice(0, 80)).filter(Boolean).slice(0, 10)
+    : [];
+  if (!question) return res.status(400).json({ error: "Введите вопрос" });
+  if (options.length < 2) return res.status(400).json({ error: "Нужно минимум два варианта" });
+
+  const gid = req.body.groupId ? parseInt(req.body.groupId, 10) : null;
+  const toId = req.body.to ? parseInt(req.body.to, 10) : null;
+  if ((gid && toId) || (!gid && !toId)) return res.status(400).json({ error: "Не выбран чат" });
+
+  if (gid) {
+    if (!isGroupMember(gid, req.user.id)) return res.status(403).json({ error: "Вы не участник этой группы" });
+  } else {
+    const target = db.prepare("SELECT id, is_bot FROM users WHERE id = ?").get(toId);
+    if (!target) return res.status(404).json({ error: "Пользователь не найден" });
+    if (target.is_bot) return res.status(400).json({ error: "Ботам нельзя отправлять опросы" });
+    if (toId === req.user.id) return res.status(400).json({ error: "Нельзя создать опрос для себя" });
+  }
+
+  const now = Date.now();
+  const info = db
+    .prepare(
+      "INSERT INTO messages (from_user, to_user, text, type, created_at, read, group_id) VALUES (?, ?, ?, 'text', ?, 0, ?)"
+    )
+    .run(req.user.id, gid ? req.user.id : toId, "Опрос: " + question, now, gid);
+  const messageId = info.lastInsertRowid;
+
+  db.prepare("INSERT INTO polls (message_id, question, options, multi) VALUES (?, ?, ?, ?)").run(
+    messageId,
+    question,
+    JSON.stringify(options),
+    req.body.multi ? 1 : 0
+  );
+
+  const row = db.prepare("SELECT * FROM messages WHERE id = ?").get(messageId);
+  const payload = messageToPublic(row, req.user.id);
+  emitChatEvent(row, "new_message", payload);
+  res.json({ ok: true, message: payload });
+});
+
+app.get("/api/pins", authMiddleware, (req, res) => {
+  const key = chatKeyFromQuery(req.user.id, req.query.groupId, req.query.otherId);
+  if (!key) return res.status(400).json({ error: "Неверный чат" });
+  const pin = db.prepare("SELECT * FROM pinned_messages WHERE chat_key = ?").get(key);
+  if (!pin) return res.json({ message: null });
+  const row = db.prepare("SELECT * FROM messages WHERE id = ?").get(pin.message_id);
+  if (!row || !canAccessMessage(row, req.user.id)) return res.json({ message: null });
+  res.json({ message: messageToPublic(row, req.user.id) });
+});
+
+app.post("/api/pins", authMiddleware, (req, res) => {
+  const msgId = parseInt(req.body.messageId, 10);
+  const msg = db.prepare("SELECT * FROM messages WHERE id = ?").get(msgId);
+  if (!msg) return res.status(404).json({ error: "Сообщение не найдено" });
+  if (!canAccessMessage(msg, req.user.id)) return res.status(403).json({ error: "Нет доступа к сообщению" });
+  if (msg.deleted_for_everyone) return res.status(400).json({ error: "Нельзя закрепить удалённое сообщение" });
+
+  db.prepare(
+    "INSERT INTO pinned_messages (chat_key, message_id, pinned_by, pinned_at) VALUES (?, ?, ?, ?) " +
+      "ON CONFLICT(chat_key) DO UPDATE SET message_id = excluded.message_id, pinned_by = excluded.pinned_by, pinned_at = excluded.pinned_at"
+  ).run(messageChatKey(msg), msg.id, req.user.id, Date.now());
+
+  notifyPinChanged(msg);
+  res.json({ ok: true, message: messageToPublic(msg, req.user.id) });
+});
+
+app.delete("/api/pins", authMiddleware, (req, res) => {
+  const key = chatKeyFromQuery(req.user.id, req.query.groupId, req.query.otherId);
+  if (!key) return res.status(400).json({ error: "Неверный чат" });
+
+  const gid = parseInt(req.query.groupId, 10);
+  const otherId = parseInt(req.query.otherId, 10);
+  const userIds = gid ? groupMemberIds(gid) : [...new Set([req.user.id, otherId])];
+
+  db.prepare("DELETE FROM pinned_messages WHERE chat_key = ?").run(key);
+  userIds.forEach(uid =>
+    emitToUser(uid, "pin_changed", { chatKey: key, groupId: gid || null, userIds, messageId: null })
+  );
+  res.json({ ok: true });
+});
+
+app.post("/api/messages/:id/forward", authMiddleware, (req, res) => {
+  const msgId = parseInt(req.params.id, 10);
+  const original = db.prepare("SELECT * FROM messages WHERE id = ?").get(msgId);
+  if (!original) return res.status(404).json({ error: "Сообщение не найдено" });
+  if (!canAccessMessage(original, req.user.id)) return res.status(403).json({ error: "Нет доступа к сообщению" });
+  if (original.deleted_for_everyone) return res.status(400).json({ error: "Сообщение удалено" });
+  if (db.prepare("SELECT 1 FROM polls WHERE message_id = ?").get(original.id)) {
+    return res.status(400).json({ error: "Опросы пока нельзя пересылать" });
+  }
+
+  const gid = req.body.groupId ? parseInt(req.body.groupId, 10) : null;
+  const toId = req.body.to ? parseInt(req.body.to, 10) : null;
+  if ((gid && toId) || (!gid && !toId)) return res.status(400).json({ error: "Не выбран чат" });
+
+  if (gid) {
+    if (!isGroupMember(gid, req.user.id)) return res.status(403).json({ error: "Вы не участник этой группы" });
+  } else {
+    const target = db.prepare("SELECT id, is_bot FROM users WHERE id = ?").get(toId);
+    if (!target) return res.status(404).json({ error: "Пользователь не найден" });
+    if (target.is_bot) return res.status(400).json({ error: "Ботам нельзя пересылать сообщения" });
+    if (toId === req.user.id) return res.status(400).json({ error: "Нельзя переслать сообщение самому себе" });
+  }
+
+  const author = db.prepare("SELECT display_name FROM users WHERE id = ?").get(original.from_user);
+  const now = Date.now();
+  const info = db
+    .prepare(
+      "INSERT INTO messages (from_user, to_user, text, type, media_url, media_name, created_at, read, group_id, forwarded_from, forwarded_name) " +
+        "VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)"
+    )
+    .run(
+      req.user.id,
+      gid ? req.user.id : toId,
+      original.text || "",
+      original.type || "text",
+      original.media_url || null,
+      original.media_name || null,
+      now,
+      gid,
+      original.from_user,
+      author ? author.display_name : ""
+    );
+
+  const row = db.prepare("SELECT * FROM messages WHERE id = ?").get(info.lastInsertRowid);
+  const payload = messageToPublic(row, req.user.id);
+  emitChatEvent(row, "new_message", payload);
+  res.json({ ok: true, message: payload });
+});
+
+app.get("/api/search/messages", authMiddleware, (req, res) => {
+  const q = String(req.query.q || "").trim().slice(0, 60);
+  if (q.length < 2) return res.json([]);
+
+  const gid = req.query.groupId ? parseInt(req.query.groupId, 10) : null;
+  const otherId = req.query.otherId ? parseInt(req.query.otherId, 10) : null;
+  if ((gid && otherId) || (!gid && !otherId)) return res.status(400).json({ error: "Неверный чат" });
+
+  let rows;
+  if (gid) {
+    if (!isGroupMember(gid, req.user.id)) return res.status(403).json({ error: "Вы не участник этой группы" });
+    rows = db
+      .prepare(
+        `SELECT m.*, u.display_name AS sender_name, u.color AS sender_color, u.avatar_url AS sender_avatar
+         FROM messages m JOIN users u ON u.id = m.from_user
+         WHERE m.group_id = ? AND NOT m.deleted_for_everyone
+           AND NOT EXISTS (SELECT 1 FROM group_message_deletes d WHERE d.message_id = m.id AND d.user_id = ?)
+         ORDER BY m.id DESC LIMIT 3000`
+      )
+      .all(gid, req.user.id);
+  } else {
+    if (!otherId) return res.status(400).json({ error: "Неверный чат" });
+    rows = db
+      .prepare(
+        `SELECT * FROM messages
+         WHERE group_id IS NULL
+           AND ((from_user = ? AND to_user = ?) OR (from_user = ? AND to_user = ?))
+           AND NOT deleted_for_everyone
+         ORDER BY id DESC LIMIT 3000`
+      )
+      .all(req.user.id, otherId, otherId, req.user.id);
+  }
+
+  const needle = q.toLocaleLowerCase("ru-RU");
+  const found = rows
+    .filter(row => (row.text || "").toLocaleLowerCase("ru-RU").includes(needle))
+    .slice(0, 30)
+    .map(row => messageToPublic(row, req.user.id))
+    .filter(msg => !msg.deletedForMe);
+  res.json(found);
+});
+
+app.post("/api/messages/:id/press", authMiddleware, (req, res) => {
+  const msgId = parseInt(req.params.id, 10);
+  const data = String(req.body.data || req.body.callback_data || "").slice(0, 64);
+  if (!data) return res.status(400).json({ error: "Пустые данные кнопки" });
+
+  const msg = db.prepare("SELECT * FROM messages WHERE id = ?").get(msgId);
+  if (!msg) return res.status(404).json({ error: "Сообщение не найдено" });
+  if (msg.to_user !== req.user.id || msg.group_id) return res.status(403).json({ error: "Это не ваш чат с ботом" });
+  if (!canAccessMessage(msg, req.user.id)) return res.status(403).json({ error: "Нет доступа" });
+
+  const bot = db.prepare("SELECT * FROM users WHERE id = ? AND is_bot = 1").get(msg.from_user);
+  if (!bot) return res.status(400).json({ error: "Это не сообщение бота" });
+  if (!bot.bot_api) return res.status(400).json({ error: "У бота не включён HTTP Bot API" });
+
+  const owner = db.prepare("SELECT * FROM users WHERE id = ?").get(req.user.id);
+  const callbackId = crypto.randomBytes(8).toString("hex");
+  db.prepare("INSERT INTO bot_callback_queries (id, bot_id, user_id, created_at) VALUES (?, ?, ?, ?)").run(
+    callbackId,
+    bot.id,
+    req.user.id,
+    Date.now()
+  );
+  db.prepare("DELETE FROM bot_callback_queries WHERE created_at < ?").run(Date.now() - 24 * 60 * 60 * 1000);
+
+  queueBotUpdate(bot.id, {
+    callback_query: {
+      id: callbackId,
+      from: tgUser(owner),
+      data,
+      message: tgMessageFromRow(msg, owner),
+    },
+  });
+  res.json({ ok: true });
 });
 
 /* ---------------- SOCKET.IO REALTIME ---------------- */
@@ -1863,7 +2699,7 @@ io.on("connection", socket => {
     /* ---------- Личное сообщение ---------- */
     // Сообщение боту попадает в stdin его программы, а не в обычный чат
     const targetRow = db
-      .prepare("SELECT id, is_bot, bot_owner_id FROM users WHERE id = ?")
+      .prepare("SELECT id, is_bot, bot_owner_id, bot_api, bot_enabled FROM users WHERE id = ?")
       .get(toId);
     const targetBot = targetRow && targetRow.is_bot ? targetRow : null;
 
@@ -1898,7 +2734,7 @@ io.on("connection", socket => {
       .run(uid, toId, cleanText, msgType, mediaUrl || null, mediaName || null, now, replyToId);
 
     const author = db
-      .prepare("SELECT display_name, color, avatar_url FROM users WHERE id = ?")
+      .prepare("SELECT username, display_name, color, avatar_url FROM users WHERE id = ?")
       .get(uid);
     const payload = {
       id: info.lastInsertRowid,
@@ -1925,6 +2761,28 @@ io.on("connection", socket => {
     if (targetBot) {
       const bot = db.prepare("SELECT * FROM users WHERE id = ? AND is_bot = 1").get(targetBot.id);
       if (!bot) return;
+
+      if (bot.bot_api) {
+        if (bot.bot_enabled) {
+          queueBotUpdate(bot.id, {
+            message: {
+              message_id: info.lastInsertRowid,
+              from: tgUser({ id: uid, ...author, is_bot: false }),
+              chat: {
+                id: uid,
+                type: "private",
+                first_name: author ? author.display_name : "Чат",
+                username: author ? author.username : undefined,
+              },
+              date: Math.floor(now / 1000),
+              text: cleanText,
+              ...(replyToId ? { reply_to_message_id: replyToId } : {}),
+            },
+          });
+        }
+        return;
+      }
+
       botEngine
         .feed(bot, cleanText, evt => {
           postBotMessageById(evt.botId, evt.ownerId, evt.text, evt.isError);
@@ -1957,6 +2815,7 @@ io.on("connection", socket => {
     db.prepare(
       "UPDATE messages SET read = 1 WHERE from_user = ? AND to_user = ? AND group_id IS NULL"
     ).run(fromId, uid);
+    emitToUser(fromId, "messages_read", { by: uid });
   });
 
   socket.on("typing", ({ to, groupId }) => {
