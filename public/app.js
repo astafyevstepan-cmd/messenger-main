@@ -77,7 +77,8 @@ let messagesCache = {};     // chatKey -> массив сообщений
 let typingTimeout = null;
 let pendingAttachment = null; // { file, previewUrl, type, meta }
 let pendingFolder = null; // { folder, files }
-let voiceDraft = null; // { blob, file, url, duration, peaks }let replyingTo = null; // сообщение, на которое отвечаем (из messagesCache)
+let voiceDraft = null; // { blob, file, url, duration, peaks }
+let replyingTo = null; // сообщение, на которое отвечаем (из messagesCache)
 let pinnedMessage = null;
 const drafts = {}; // chatKey -> черновик
 let activeForwardMessage = null;
@@ -87,6 +88,9 @@ const onlineUsers = new Set(); // id пользователей, которые 
 
 function chatKey(type, id){
   return (type === "group" ? "g:" : "u:") + id;
+}
+function isGroupChat(){
+  return !!activeChat && activeChat.type === "group";
 }
 function isSavedChat(){
   return !!activeChat && !!activeChat.isSaved;
