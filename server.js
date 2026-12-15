@@ -1940,6 +1940,7 @@ function messageToPublic(r, myId) {
     type: r.type || "text",
     mediaUrl: deleted ? null : r.media_url,
     mediaName: deleted ? null : r.media_name,
+    mediaMeta: deleted ? null : parseMediaMeta(r.media_meta),
     createdAt: r.created_at,
     read: !!r.read,
     deleted,
@@ -2079,7 +2080,7 @@ app.get("/api/conversations", authMiddleware, (req, res) => {
   const rows = db
     .prepare(
       `
-      SELECT u.id, u.username, u.display_name, u.color, u.avatar_url, u.is_bot, u.bot_language, u.bot_api,
+      SELECT u.id, u.username, u.display_name, u.color, u.avatar_url, u.is_bot, u.bot_language, u.bot_api, u.bot_builtin,
         (SELECT text FROM messages m2 WHERE m2.group_id IS NULL AND ((m2.from_user=u.id AND m2.to_user=@me) OR (m2.from_user=@me AND m2.to_user=u.id))
           AND NOT (m2.deleted_for_everyone OR (m2.from_user=@me AND m2.deleted_for_sender) OR (m2.to_user=@me AND m2.deleted_for_receiver))
           ORDER BY m2.created_at DESC, m2.id DESC LIMIT 1) AS last_text,
@@ -2101,28 +2102,76 @@ app.get("/api/conversations", authMiddleware, (req, res) => {
     )
     .all({ me: myId });
 
-  res.json(
-    rows.map(r => ({
-      id: r.id,
+  const list = rows.map(r => ({
+    id: r.id,
+    type: "user",
+    username: r.username,
+    displayName: r.display_name,
+    color: r.color,
+    avatarUrl: r.avatar_url,
+    isBot: !!r.is_bot,
+    isBuiltin: r.bot_builtin === "vobla",
+    isSaved: false,
+    botLanguage: r.bot_language || null,
+    apiEnabled: !!r.bot_api,
+    lastText: r.last_type && r.last_type !== "text" ? mediaLabel(r.last_type) : r.last_text,
+    lastTime: r.last_time,
+    unread: r.unread,
+  }));
+
+  // «Избранное» — чат с самим собой. Он есть у каждого, даже до первой заметки.
+  const selfChat = list.find(c => c.id === myId);
+  if (selfChat) {
+    Object.assign(selfChat, { displayName: "Избранное", username: "saved", color: "#64748b", isSaved: true, avatarUrl: null });
+  } else {
+    list.push({
+      id: myId,
       type: "user",
-      username: r.username,
-      displayName: r.display_name,
-      color: r.color,
-      avatarUrl: r.avatar_url,
-      isBot: !!r.is_bot,
-      botLanguage: r.bot_language || null,
-      apiEnabled: !!r.bot_api,
-      lastText: r.last_type && r.last_type !== "text" ? mediaLabel(r.last_type) : r.last_text,
-      lastTime: r.last_time,
-      unread: r.unread,
-    }))
-  );
+      username: "saved",
+      displayName: "Избранное",
+      color: "#64748b",
+      avatarUrl: null,
+      isBot: false,
+      isBuiltin: false,
+      isSaved: true,
+      lastText: "",
+      lastTime: 0,
+      unread: 0,
+    });
+  }
+
+  // Вобла видна сразу после регистрации, даже если с ней ещё не писались.
+  const vobla = getBuiltinBot();
+  if (vobla && !list.some(c => c.id === vobla.id)) {
+    list.push({
+      id: vobla.id,
+      type: "user",
+      username: vobla.username,
+      displayName: vobla.display_name,
+      color: vobla.color,
+      avatarUrl: vobla.avatar_url,
+      isBot: true,
+      isBuiltin: true,
+      isSaved: false,
+      botLanguage: "builtin",
+      apiEnabled: false,
+      lastText: "Знакомство с Воблой",
+      lastTime: 0,
+      unread: 0,
+    });
+  } else if (vobla) {
+    const v = list.find(c => c.id === vobla.id);
+    if (v) v.isBuiltin = true;
+  }
+
+  res.json(list);
 });
 
 function mediaLabel(type) {
   if (type === "image") return "Фото";
   if (type === "video") return "Видео";
   if (type === "audio") return "Аудио";
+  if (type === "folder") return "Папка";
   return "Файл";
 }
 
@@ -2782,6 +2831,13 @@ app.post("/api/messages/:id/press", authMiddleware, (req, res) => {
 
   const bot = db.prepare("SELECT * FROM users WHERE id = ? AND is_bot = 1").get(msg.from_user);
   if (!bot) return res.status(400).json({ error: "Это не сообщение бота" });
+
+  if (bot.bot_builtin === "vobla") {
+    const question = { fact: "расскажи интересный факт", math: "сколько будет 2+2?" }[data] || "привет";
+    scheduleVoblaReply(bot, req.user.id, question);
+    return res.json({ ok: true, toast: "Вобла думает…" });
+  }
+
   if (!bot.bot_api) return res.status(400).json({ error: "У бота не включён HTTP Bot API" });
 
   const owner = db.prepare("SELECT * FROM users WHERE id = ?").get(req.user.id);
@@ -2914,11 +2970,13 @@ io.on("connection", socket => {
   io.emit("presence", { userId: uid, online: true });
 
   /* ---------- Текстовые и медиа-сообщения ---------- */
-  socket.on("send_message", ({ to, groupId, text, type, mediaUrl, mediaName, replyTo }) => {
+  socket.on("send_message", ({ to, groupId, text, type, mediaUrl, mediaName, replyTo, mediaMeta }) => {
     const msgType = type && type !== "text" ? type : "text";
+    const meta = normalizeMediaMeta(mediaMeta);
+    const isFolder = msgType === "folder" && !!(meta && meta.files && meta.files.length);
 
     if (msgType === "text" && (!text || !text.trim())) return;
-    if (msgType !== "text" && !mediaUrl) return;
+    if (msgType !== "text" && !mediaUrl && !isFolder) return;
 
     const gid = groupId ? parseInt(groupId, 10) : null;
     const toId = to ? parseInt(to, 10) : null;
@@ -2944,9 +3002,9 @@ io.on("connection", socket => {
 
       const info = db
         .prepare(
-          "INSERT INTO messages (from_user, to_user, text, type, media_url, media_name, created_at, read, reply_to, group_id) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?)"
+          "INSERT INTO messages (from_user, to_user, text, type, media_url, media_name, created_at, read, reply_to, group_id, media_meta) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)"
         )
-        .run(uid, uid, cleanText, msgType, mediaUrl || null, mediaName || null, now, replyToId, gid);
+        .run(uid, uid, cleanText, msgType, mediaUrl || null, mediaName || (isFolder ? "Папка" : null), now, replyToId, gid, meta ? JSON.stringify(meta) : null);
 
       const author = db
         .prepare("SELECT display_name, color, avatar_url FROM users WHERE id = ?")
@@ -2962,7 +3020,8 @@ io.on("connection", socket => {
         text: cleanText,
         type: msgType,
         mediaUrl: mediaUrl || null,
-        mediaName: mediaName || null,
+        mediaName: mediaName || (isFolder ? "Папка" : null),
+        mediaMeta: meta,
         createdAt: now,
         read: false,
         deleted: false,
@@ -2977,15 +3036,16 @@ io.on("connection", socket => {
     /* ---------- Личное сообщение ---------- */
     // Сообщение боту попадает в stdin его программы, а не в обычный чат
     const targetRow = db
-      .prepare("SELECT id, is_bot, bot_owner_id, bot_api, bot_enabled FROM users WHERE id = ?")
+      .prepare("SELECT id, is_bot, bot_owner_id, bot_api, bot_enabled, bot_builtin FROM users WHERE id = ?")
       .get(toId);
     const targetBot = targetRow && targetRow.is_bot ? targetRow : null;
+    const builtinBot = targetBot && targetBot.bot_builtin === "vobla" ? targetBot : null;
 
-    if (targetBot && targetBot.bot_owner_id !== uid) {
+    if (targetBot && !builtinBot && targetBot.bot_owner_id !== uid) {
       socket.emit("error_message", { error: "Это чужой бот" });
       return;
     }
-    if (targetBot && msgType !== "text") {
+    if (targetBot && msgType !== "text" && !builtinBot) {
       postBotMessageById(targetBot.id, uid, "Ботам можно отправлять только текст. Файлы и медиа не поддерживаются.", true);
       return;
     }
@@ -3007,9 +3067,20 @@ io.on("connection", socket => {
 
     const info = db
       .prepare(
-        "INSERT INTO messages (from_user, to_user, text, type, media_url, media_name, created_at, read, reply_to) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)"
+        "INSERT INTO messages (from_user, to_user, text, type, media_url, media_name, created_at, read, reply_to, media_meta) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
       )
-      .run(uid, toId, cleanText, msgType, mediaUrl || null, mediaName || null, now, replyToId);
+      .run(
+        uid,
+        toId,
+        cleanText,
+        msgType,
+        mediaUrl || null,
+        mediaName || (isFolder ? "Папка" : null),
+        now,
+        toId === uid ? 1 : 0,
+        replyToId,
+        meta ? JSON.stringify(meta) : null
+      );
 
     const author = db
       .prepare("SELECT username, display_name, color, avatar_url FROM users WHERE id = ?")
@@ -3025,9 +3096,10 @@ io.on("connection", socket => {
       text: cleanText,
       type: msgType,
       mediaUrl: mediaUrl || null,
-      mediaName: mediaName || null,
+      mediaName: mediaName || (isFolder ? "Папка" : null),
+      mediaMeta: meta,
       createdAt: now,
-      read: false,
+      read: toId === uid,
       deleted: false,
       edited: false,
       replyTo: replyToId ? buildReplyPreview(db.prepare("SELECT * FROM messages WHERE id = ?").get(replyToId)) : null,
@@ -3039,6 +3111,11 @@ io.on("connection", socket => {
     if (targetBot) {
       const bot = db.prepare("SELECT * FROM users WHERE id = ? AND is_bot = 1").get(targetBot.id);
       if (!bot) return;
+
+      if (bot.bot_builtin === "vobla") {
+        scheduleVoblaReply(bot, uid, cleanText);
+        return;
+      }
 
       if (bot.bot_api) {
         if (bot.bot_enabled) {

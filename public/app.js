@@ -1,4 +1,73 @@
-/* ===================== STATE ===================== */
+const THEME_KEY = "messengerThreeToneTheme";
+const DEFAULT_THEME = ["#4a9eff", "#6366f1", "#22d3ee"];
+const THEME_PRESETS = [
+  ["#4a9eff", "#6366f1", "#22d3ee"],
+  ["#ff6b9d", "#845ef7", "#ffb86b"],
+  ["#22c55e", "#14b8a6", "#60a5fa"],
+  ["#f97316", "#ef4444", "#facc15"],
+  ["#a855f7", "#ec4899", "#38bdf8"],
+  ["#64748b", "#334155", "#94a3b8"],
+];
+
+function hexMix(a, b, pct){
+  const ah = parseInt(a.slice(1),16), bh = parseInt(b.slice(1),16);
+  const ar = ah>>16, ag=(ah>>8)&255, ab=ah&255;
+  const br=bh>>16, bg=(bh>>8)&255, bb=bh&255;
+  const t=Math.max(0,Math.min(1,pct));
+  const r=Math.round(ar+(br-ar)*t), g=Math.round(ag+(bg-ag)*t), bv=Math.round(ab+(bb-ab)*t);
+  return "#"+[r,g,bv].map(v=>v.toString(16).padStart(2,"0")).join("");
+}
+
+function applyThreeToneTheme(colors, persist=true){
+  if(!Array.isArray(colors) || colors.length !== 3) colors = DEFAULT_THEME;
+  const [c1,c2,c3] = colors;
+  const root=document.documentElement;
+  root.style.setProperty("--accent", c1);
+  root.style.setProperty("--accent-2", c2);
+  root.style.setProperty("--accent-light", c3);
+  root.style.setProperty("--accent-grad", `linear-gradient(135deg,${c1} 0%,${c2} 52%,${c3} 100%)`);
+  root.style.setProperty("--bubble-out", `linear-gradient(135deg,${c1} 0%,${c2} 70%,${hexMix(c2,c3,.35)} 100%)`);
+  root.style.setProperty("--ring", `0 0 0 3px ${c3}55`);
+  document.body.style.setProperty("--theme-spark", c3);
+  if(persist) localStorage.setItem(THEME_KEY, JSON.stringify(colors));
+  const c1i=document.getElementById("themeC1"), c2i=document.getElementById("themeC2"), c3i=document.getElementById("themeC3");
+  if(c1i) c1i.value=c1;
+  if(c2i) c2i.value=c2;
+  if(c3i) c3i.value=c3;
+}
+
+function loadThreeToneTheme(){
+  try{
+    const saved=JSON.parse(localStorage.getItem(THEME_KEY)||"null");
+    applyThreeToneTheme(Array.isArray(saved)&&saved.length===3?saved:DEFAULT_THEME,false);
+  }catch(e){ applyThreeToneTheme(DEFAULT_THEME,false); }
+}
+
+function initThemeControls(){
+  const presets=document.getElementById("themePresets");
+  if(presets){
+    presets.innerHTML="";
+    THEME_PRESETS.forEach(colors=>{
+      const b=document.createElement("button");
+      b.type="button";
+      b.className="theme-preset";
+      b.style.setProperty("--preset-gradient",`linear-gradient(135deg,${colors[0]},${colors[1]} 52%,${colors[2]})`);
+      b.title="Трёхцветная тема";
+      b.onclick=()=>applyThreeToneTheme(colors,true);
+      presets.appendChild(b);
+    });
+  }
+  const apply=document.getElementById("applyThemeBtn");
+  if(apply) apply.onclick=()=>applyThreeToneTheme([
+    document.getElementById("themeC1").value,
+    document.getElementById("themeC2").value,
+    document.getElementById("themeC3").value,
+  ],true);
+  const reset=document.getElementById("resetThemeBtn");
+  if(reset) reset.onclick=()=>applyThreeToneTheme(DEFAULT_THEME,true);
+}
+loadThreeToneTheme();
+initThemeControls();
 let currentUser = null;
 let socket = null;
 let activeChatKey = null;   // "u:<id>" — личный чат, "g:<id>" — группа
@@ -6,8 +75,9 @@ let activeChat = null;      // объект активной беседы (по�
 let conversations = [];     // объединённый список: личные + группы
 let messagesCache = {};     // chatKey -> массив сообщений
 let typingTimeout = null;
-let pendingAttachment = null; // { file, previewUrl, type }
-let replyingTo = null; // сообщение, на которое отвечаем (из messagesCache)
+let pendingAttachment = null; // { file, previewUrl, type, meta }
+let pendingFolder = null; // { folder, files }
+let voiceDraft = null; // { blob, file, url, duration, peaks }let replyingTo = null; // сообщение, на которое отвечаем (из messagesCache)
 let pinnedMessage = null;
 const drafts = {}; // chatKey -> черновик
 let activeForwardMessage = null;
@@ -18,10 +88,12 @@ const onlineUsers = new Set(); // id пользователей, которые 
 function chatKey(type, id){
   return (type === "group" ? "g:" : "u:") + id;
 }
-function isGroupChat(){
-  return !!activeChat && activeChat.type === "group";
+function isSavedChat(){
+  return !!activeChat && !!activeChat.isSaved;
 }
-
+function isVoblaChat(){
+  return !!activeChat && !!activeChat.isBuiltin;
+}
 /* WebRTC call state */
 let peerConnection = null;
 let localStream = null;
@@ -1101,10 +1173,19 @@ async function openChat(conv){
   });
   input.focus();
 
-  if(!isBot){
-    document.getElementById("attachFileInput").addEventListener("change", handleAttachFile);
-    document.getElementById("pollBtn").onclick = openPollModal;
-    document.getElementById("micBtn").onclick = toggleVoiceRecording;
+    if(!isBot){
+      const attachFile=document.getElementById("attachFileInput");
+      attachFile.addEventListener("change", handleAttachFile);
+      const attachBtn=document.querySelector(".attach-btn");
+      if(attachBtn){
+        attachBtn.onclick=e=>{e.preventDefault(); toggleAttachmentMenu();};
+        attachBtn.style.cursor="pointer";
+      }
+      const menu=ensureAttachmentMenu();
+      const folderBtn=menu.querySelector('[data-menu="folder"]');
+      if(folderBtn) folderBtn.onclick=openFolderPicker;
+      document.getElementById("pollBtn").onclick=openPollModal;
+      document.getElementById("micBtn").onclick=toggleVoiceRecording;
     const stopRecBtn = document.getElementById("recordingStopBtn");
     if(stopRecBtn) stopRecBtn.onclick = stopVoiceRecording;
   }
@@ -1192,16 +1273,91 @@ function updateGroupHeader(){
   }
 }
 
+function parseMediaMeta(meta){
+  if(!meta) return null;
+  if(typeof meta==="object") return meta;
+  try{return JSON.parse(meta);}catch(e){return null;}
+}
+
+function formatFileSize(size){
+  const n=Number(size)||0;
+  if(n<1024)return n+" Б";
+  if(n<1024*1024)return Math.round(n/1024)+" КБ";
+  return (n/(1024*1024)).toFixed(n<10*1024*1024?1:0)+" МБ";
+}
+
+function renderVoiceMessage(m){
+  const meta=parseMediaMeta(m.mediaMeta)||{};
+  const peaks=Array.isArray(meta.peaks)&&meta.peaks.length?meta.peaks:Array.from({length:56},(_,i)=>.12+Math.abs(Math.sin(i*1.7))*(.22+((i*13)%17)/100));
+  const id="voice-"+m.id;
+  const duration=Number(meta.duration)||0;
+  setTimeout(()=>setupVoiceCanvas(id,m.mediaUrl,peaks,duration),0);
+  return `<div class="audio-wave-message" id="${id}"><button type="button" class="wave-play" title="Слушать">▶</button><canvas class="wave-canvas voice-spark"></canvas><span class="wave-time">${duration?fmtDuration(duration):"0:00"}</span></div>`;
+}
+
+const voicePlayers=new Map();
+function setupVoiceCanvas(id,url,peaks,duration){
+  const wrap=document.getElementById(id);
+  if(!wrap)return;
+  const canvas=wrap.querySelector("canvas");
+  const play=wrap.querySelector(".wave-play");
+  const time=wrap.querySelector(".wave-time");
+  const ctx=canvas.getContext("2d");
+  const draw=(progress=0,playing=false)=>{
+    const dpr=devicePixelRatio||1,w=canvas.clientWidth||230,h=canvas.clientHeight||42;
+    canvas.width=w*dpr;canvas.height=h*dpr;ctx.setTransform(dpr,0,0,dpr,0,0);ctx.clearRect(0,0,w,h);
+    const grad=ctx.createLinearGradient(0,0,w,0);grad.addColorStop(0,"var(--accent)");grad.addColorStop(.5,"var(--accent-2)");grad.addColorStop(1,"var(--accent-light)");
+    ctx.strokeStyle=grad;ctx.lineWidth=2;ctx.lineCap="round";ctx.shadowColor="var(--accent-light)";ctx.shadowBlur=playing?9:3;
+    const gap=w/peaks.length;
+    peaks.forEach((p,i)=>{
+      const passed=i/peaks.length<=progress;
+      ctx.globalAlpha=passed?1:.48;
+      const hbar=4+p*(h-10)*(playing&&passed?(1+(.18*Math.sin(performance.now()/70+i))):1);
+      ctx.beginPath();ctx.moveTo(i*gap+gap/2,h/2-hbar/2);ctx.lineTo(i*gap+gap/2,h/2+hbar/2);ctx.stroke();
+    });
+    ctx.globalAlpha=1;
+  };
+  draw();
+
+  play.onclick=async()=>{
+    let player=voicePlayers.get(id);
+    if(player&&player.player&&!player.player.paused){player.player.pause();play.textContent="▶";return;}
+    const audio=player?player.player:new Audio(url);
+    voicePlayers.set(id,{player:audio});
+    play.textContent="Ⅱ";
+    audio.onended=()=>{play.textContent="▶";time.textContent=fmtDuration(duration||audio.duration||0);draw(1,false);};
+    audio.ontimeupdate=()=>{
+      const total=duration||audio.duration||1;
+      const progress=Math.min(1,audio.currentTime/total);
+      time.textContent=fmtDuration(Math.max(0,total-audio.currentTime));
+      draw(progress,true);
+      requestAnimationFrame(()=>{if(!audio.paused){} });
+    };
+    try{await audio.play();}catch(e){showToast("Не удалось воспроизвести голосовое");}
+  };
+
+  canvas.onclick=()=>play.click();
+  const speedWrap=document.createElement("button");
+  speedWrap.type="button";speedWrap.className="wave-speed";speedWrap.title="Скорость";speedWrap.text="1×";
+  const speeds=[1,1.25,1.5,2,0.75];let si=0;
+  speedWrap.onclick=e=>{e.stopPropagation();si=(si+1)%speeds.length;speedWrap.textContent=speeds[si]+"×";const p=voicePlayers.get(id);if(p)p.player.playbackRate=speeds[si];};
+  wrap.appendChild(speedWrap);
+}
 function renderMediaContent(m){
-  if(!m.mediaUrl) return "";
+  if(!m.mediaUrl && m.type !== "folder") return "";
   if(m.type === "image"){
     return `<img class="msg-image" src="${m.mediaUrl}" onclick="window.open('${m.mediaUrl}','_blank')">`;
   }
   if(m.type === "video"){
     return `<video class="msg-video" src="${m.mediaUrl}" controls></video>`;
   }
+  if(m.type === "folder"){
+    const meta=parseMediaMeta(m.mediaMeta);
+    const files=meta&&Array.isArray(meta.files)?meta.files:[];
+    return `<div class="folder-card"><div class="folder-icon">${icon("file")}</div><div class="folder-meta"><span class="folder-meta-name">${escapeHtml(m.mediaName||"Папка")}</span><span class="folder-meta-count">${files.length} ${files.length===1?"файл":"файлов"}</span></div></div>${files.length?`<div class="folder-files">${files.map(f=>`<a class="folder-file" href="${escapeHtml(f.url)}" target="_blank" rel="noopener"><span>${escapeHtml(f.name)}</span><span>${formatFileSize(f.size)}</span></a>`).join("")}</div>`:""}`;
+  }
   if(m.type === "audio"){
-    return `<audio class="msg-audio" src="${m.mediaUrl}" controls></audio>`;
+    return renderVoiceMessage(m);
   }
   return `<a class="msg-file" href="${m.mediaUrl}" target="_blank">${icon("file")}<span>${escapeHtml(m.mediaName || "Файл")}</span></a>`;
 }
@@ -1408,8 +1564,78 @@ function scrollToMessage(id){
   setTimeout(()=> row.classList.remove("highlight"), 1500);
 }
 
-/* ===================== ATTACHMENTS ===================== */
-function handleAttachFile(e){
+/* ===================== ATTACHMENT MENU ===================== */
+let attachmentMenu = null;
+
+function ensureAttachmentMenu(){
+  if(attachmentMenu) return attachmentMenu;
+  const menu=document.createElement("div");
+  menu.className="attach-menu hidden";
+  menu.id="attachMenu";
+  menu.innerHTML=`
+    <div class="attach-menu-grid">
+      <button type="button" data-menu="image">${icon("file")}<span>Фото</span></button>
+      <button type="button" data-menu="video">${icon("video")}<span>Видео</span></button>
+      <button type="button" data-menu="archive">${icon("file")}<span>Архив ZIP</span></button>
+      <button type="button" data-menu="text">${icon("file")}<span>Текстовый файл</span></button>
+      <button type="button" data-menu="presentation">${icon("copy")}<span>Презентация</span></button>
+      <button type="button" data-menu="exe">${icon("terminal")}<span>EXE-файл</span></button>
+      <button type="button" data-menu="folder" style="grid-column:1/-1">${icon("users")}<span>Целая папка</span></button>
+    </div>`;
+  const chatWindow=document.getElementById("chatWindow");
+  (chatWindow||document.body).appendChild(menu);
+  attachmentMenu=menu;
+
+  menu.queryListenerAdded=true;
+  menu.querySelectorAll("[data-menu]").forEach(b=>b.onclick=()=>openAttachmentPicker(b.dataset.menu));
+  document.addEventListener("pointerdown",e=>{
+    if(!e.target.closest("#attachMenu") && !e.target.closest(".attach-btn")) menu.classList.add("hidden");
+  });
+  return menu;
+}
+
+function openAttachmentPicker(kind){
+  const input=document.getElementById("attachFileInput");
+  if(!input) return;
+  const accepts={
+    image:"image/*",
+    video:"video/*",
+    archive:".zip,.rar,.7z,.tar,.gz",
+    text:".txt,.md,.csv,.log,.json,.xml,.html,.css,.js,.ts",
+    presentation:".ppt,.pptx,.odp,.key",
+    exe:".exe,.msi,.bat,.com",
+  };
+  input.accept=accepts[kind]||"*/*";
+  input.multiple=false;
+  input.dataset.folder="0";
+  if(kind===kind && attachmentMenu) attachmentMenu.classList.add("hidden");
+  input.click();
+}
+
+function openFolderPicker(){
+  const input=document.createElement("input");
+  input.type="file";
+  input.hidden=true;
+  input.multiple=true;
+  input.setAttribute("webkitdirectory","");
+  input.setAttribute("directory","");
+  input.onchange=e=>handleFolderFiles(e.target.files);
+  document.body.appendChild(input);
+  input.click();
+  setTimeout(()=>input.remove(),1000);
+}
+
+function toggleAttachmentMenu(){
+  const menu=ensureAttachmentMenu();
+  menu.classList.toggle("hidden");
+  if(!menu.classList.contains("hidden")){
+    menu.animate([
+      {transform:"translateY(22px) rotate(-5deg) scale(.72)",opacity:0},
+      {transform:"translateY(0) rotate(0) scale(1)",opacity:1}
+    ],{duration:260,easing:"cubic-bezier(.2,.8,.2,1)"});
+  }
+}
+async function handleAttachFile(e){
   const file = e.target.files[0];
   if(!file) return;
 
@@ -1418,25 +1644,91 @@ function handleAttachFile(e){
   else if(file.type.startsWith("video/")) type = "video";
   else if(file.type.startsWith("audio/")) type = "audio";
 
-  pendingAttachment = { file, type };
-
+  pendingAttachment = { file, type, previewUrl: URL.createObjectURL(file) };
+  pendingFolder = null;
   const previewEl = document.getElementById("attachPreview");
+  if(!previewEl) return;
   previewEl.classList.remove("hidden");
 
   if(type === "image"){
-    const url = URL.createObjectURL(file);
-    previewEl.innerHTML = `<img src="${url}"> <span>${escapeHtml(file.name)}</span> <button class="cancel-attach" onclick="cancelAttachment()" aria-label="Убрать вложение">${icon("x")}</button>`;
-  } else {
+    previewEl.innerHTML = `
+      <div class="media-editor">
+        <div class="media-editor-stage"><img id="imageEditPreview" src="${pendingAttachment.previewUrl}" alt=""></div>
+        <div class="media-editor-tools">
+          <button type="button" data-photo-action="rotate-left">↶ Повернуть</button>
+          <button type="button" data-photo-action="rotate-right">↷ Повернуть</button>
+          <button type="button" data-photo-action="flip">⇄ Отразить</button>
+          <button type="button" data-photo-ratio="1:1">1:1</button>
+          <button type="button" data-photo-ratio="4:5">4:5</button>
+          <button type="button" data-photo-ratio="16:9">16:9</button>
+          <button type="button" data-photo-ratio="9:16">9:16</button>
+          <button type="button" data-photo-action="reset">Сброс</button>
+          <button type="button" class="cancel-attach" onclick="cancelAttachment()" aria-label="Убрать">${icon("x")}</button>
+        </div>
+      </div>`;
+    setupImageEditor();
+  }else if(type === "video"){
+    previewEl.innerHTML = `<div class="media-editor"><div class="media-editor-stage"><video id="videoEditPreview" src="${pendingAttachment.previewUrl}" controls></video></div><div class="media-editor-tools"><button type="button" onclick="cancelAttachment()">Отменить</button><button type="button" onclick="sendMessage()">Отправить видео</button></div></div>`;
+  }else{
     previewEl.innerHTML = `<span class="attach-name">${icon("file")} ${escapeHtml(file.name)}</span> <button class="cancel-attach" onclick="cancelAttachment()" aria-label="Убрать вложение">${icon("x")}</button>`;
+  }
+}
+
+let photoEditorState={rotation:0,flip:-1,ratio:null};
+function setupImageEditor(){
+  photoEditorState={rotation:0,flip:-1,ratio:null};
+  const img=document.getElementById("imageEditPreview");
+  if(!img) return;
+  const apply=()=>{
+    img.style.transform=`rotate(${photoEditorState.rotation}deg) scaleX(${photoEditorState.flip})`;
+    const stage=img.parentElement;
+    if(stage){
+      stage.style.aspectRatio=photoEditorState.ratio||"auto";
+      stage.style.height=photoEditorState.ratio?"280px":"auto";
+    }
+  };
+  document.querySelectorAll("[data-photo-action],[data-photo-ratio]").forEach(b=>{
+    b.onclick=()=>{
+      const action=b.dataset.photoAction;
+      const ratio=b.dataset.photoRatio;
+      if(action==="rotate-left") photoEditorState.rotation-=90;
+      if(action==="rotate-right") photoEditorState.rotation+=90;
+      if(action==="flip") photoEditorState.flip*=-1;
+      if(action==="reset") photoEditorState={rotation:0,flip:-1,ratio:null};
+      if(ratio) photoEditorState.ratio=ratio.replace(":","/");
+      apply();
+    };
+  });
+  apply();
+}
+
+async function handleFolderFiles(fileList){
+  if(!fileList || !fileList.length) return;
+  const files=[...fileList].slice(0,100);
+  const first=files[0];
+  const pathName=first.webkitRelativePath||"";
+  const folderName=pathName.includes("/")?pathName.split("/")[0]:"Папка";
+  pendingFolder={folder:folderName,files};
+  pendingAttachment=null;
+  const preview=document.getElementById("attachPreview");
+  if(preview){
+    preview.classList.remove("hidden");
+    preview.innerHTML=`<div class="folder-card"><div class="folder-icon">${icon("file")}</div><div class="folder-meta"><span class="folder-meta-name">${escapeHtml(folderName)}</span><span class="folder-meta-count">${files.length} ${files.length===1?"файл":"файлов"}</span></div><button class="cancel-attach" onclick="cancelAttachment()" aria-label="Убрать папку">${icon("x")}</button></div>`;
   }
 }
 
 function cancelAttachment(){
   pendingAttachment = null;
+  pendingFolder = null;
   const previewEl = document.getElementById("attachPreview");
-  if(previewEl){ previewEl.classList.add("hidden"); previewEl.innerHTML = ""; }
+  if(previewEl){ previewEl.classList.add("hidden"); previewEl.innerHTML=""; }
   const fileInput = document.getElementById("attachFileInput");
-  if(fileInput) fileInput.value = "";
+  if(fileInput) fileInput.value="";
+  if(voiceDraft){
+    voiceDraft=null;
+    const bar=document.getElementById("voiceDraftBar");
+    if(bar) bar.remove();
+  }
 }
 
 /* ===================== SEND MESSAGE ===================== */
@@ -1453,10 +1745,36 @@ function getSelectedFile(){
   return { file, type };
 }
 
+async function sendFolder(){
+  if(!pendingFolder || !activeChat) return;
+  const sendBtn=document.getElementById("sendBtn");
+  if(sendBtn) sendBtn.disabled=true;
+  try{
+    const form=new FormData();
+    form.append("folder",pendingFolder.folder);
+    pendingFolder.files.forEach(f=>form.append("files",f,f.webkitRelativePath||f.name));
+    const uploaded=await apiUpload("/api/upload/folder",form);
+    const meta={voice:false,files:uploaded.files};
+    socket.emit("send_message",Object.assign({
+      type:"folder",
+      mediaUrl:null,
+      mediaName:uploaded.folder,
+      mediaMeta:meta,
+      text:"",
+      replyTo:replyingTo?replyingTo.id:null,
+    },isGroupChat()?{groupId:activeChat.id}:{to:activeChat.id}));
+    playMessageSentSound();
+    cancelAttachment();
+  }catch(err){ showToast("Не удалось отправить папку: "+err.message); }
+  finally{ if(sendBtn){sendBtn.disabled=false;sendBtn.innerHTML=icon("send");} }
+}
+
 async function sendMessage(){
   const input = document.getElementById("msgInput");
   if(!input || !activeChat) return;
   const text = input.value.trim();
+
+  if(pendingFolder){ await sendFolder(); return; }
 
   // Файл можно отправить без текста: проверяем вложение раньше текста
   const attachment = pendingAttachment || getSelectedFile();
@@ -1969,8 +2287,7 @@ async function toggleVoiceRecording(){
       updateRecordingUi(false);
       if(!chunks.length || elapsed < 500) return;
       const blob = new Blob(chunks, { type: mime || "audio/webm" });
-      const file = new File([blob], "voice-" + Date.now() + ".webm", { type: blob.type });
-      await sendVoiceMessage(file);
+      await openVoiceDraft(blob, mime || blob.type || "audio/webm");
     };
     rec.start();
     updateRecordingUi(true);
@@ -2012,7 +2329,7 @@ function stopVoiceRecording(){
   }
 }
 
-async function sendVoiceMessage(file){
+async function sendVoiceMessage(file, meta){
   if(!activeChat) return;
   try{
     const formData = new FormData();
@@ -2022,12 +2339,110 @@ async function sendVoiceMessage(file){
       type: "audio",
       mediaUrl: uploaded.url,
       mediaName: uploaded.name || "Голосовое сообщение",
+      mediaMeta: normalizeMediaMeta(Object.assign({voice:true},meta||{})),
       text: "",
     }, isGroupChat() ? { groupId: activeChat.id } : { to: activeChat.id }));
     playMessageSentSound();
   }catch(err){
     showToast("Не удалось отправить голосовое: " + err.message);
   }
+}
+
+function normalizeMediaMeta(value){
+  if(!value || typeof value !== "object") return null;
+  const out={};
+  if(value.voice) out.voice=true;
+  if(Number.isFinite(Number(value.duration))) out.duration=Math.max(0,Number(value.duration));
+  if(Array.isArray(value.peaks)) out.peaks=value.peaks.slice(0,128).map(p=>Math.max(0,Math.min(1,Number(p)||0)));
+  if(Array.isArray(value.files)) out.files=value.files.slice(0,100);
+  return Object.keys(out).length?out:null;
+}
+
+async function buildVoicePeaks(blob){
+  try{
+    const ctx=getAudioCtx();
+    if(!ctx) return [];
+    const arr=await blob.arrayBuffer();
+    const decoded=await ctx.decodeAudioData(arr.slice(0));
+    const data=decoded.getChannelData(0);
+    const count=56;
+    const block=Math.max(1,Math.floor(data.length/count));
+    const peaks=[];
+    for(let i=0;i<count;i++){
+      let sum=0;
+      const start=i*block;
+      const end=Math.min(start+block,data.length);
+      for(let j=start;j<end;j+=32) sum+=Math.abs(data[j]||0);
+      peaks.push(Math.max(.05,Math.min(1,sum/Math.max(1,(end-start)/32)*3)));
+    }
+    return peaks;
+  }catch(e){ return Array.from({length:56},()=>.12+Math.random()*.25); }
+}
+
+async function openVoiceDraft(blob,mime){
+  const file=new File([blob],"voice-"+Date.now()+".webm",{type:mime||blob.type||"audio/webm"});
+  let duration=0;
+  const url=URL.createObjectURL(blob);
+  const probe=new Audio(url);
+  await new Promise(resolve=>{probe.onloadedmetadata=resolve;probe.onerror=resolve;setTimeout(resolve,1500);});
+  duration=Number.isFinite(probe.duration)?probe.duration:0;
+  const peaks=await buildVoicePeaks(blob);
+  voiceDraft={blob,file,url,duration,peaks,start:0,end:duration||0};
+
+  const preview=document.getElementById("attachPreview");
+  if(preview){
+    preview.classList.remove("hidden");
+    preview.innerHTML=`<div class="voice-editor">
+      <canvas id="voiceDraftCanvas" class="voice-editor-canvas" height="54"></canvas>
+      <div class="voice-trim"><span id="voiceTrimStart">0:00</span><input id="voiceTrimRange" type="range" min="0" max="100" value="100"><span id="voiceTrimEnd">${duration?fmtDuration(duration):"0:00"}</span></div>
+      <div class="voice-speed-list"><button type="button" data-vspeed="0.75">0.75×</button><button type="button" data-vspeed="1" class="active">1×</button><button type="button" data-vspeed="1.25">1.25×</button><button type="button" data-vspeed="1.5">1.5×</button><button type="button" data-vspeed="2">2×</button></div>
+      <div class="media-editor-tools"><button type="button" onclick="previewVoiceDraft()">Прослушать</button><button type="button" onclick="confirmVoiceDraft()">Отправить</button><button type="button" onclick="cancelAttachment()">Отменить</button></div>
+    </div>`;
+    drawVoiceDraftCanvas();
+    const trim=document.getElementById("voiceTrimRange");
+    if(trim) trim.oninput=()=>{voiceDraft.end=duration*(Number(trim.value)/100);const el=document.getElementById("voiceTrimEnd");if(el)el.textContent=fmtDuration(voiceDraft.end);drawVoiceDraftCanvas();};
+    document.querySelectorAll("[data-vspeed]").forEach(b=>b.onclick=()=>{document.querySelectorAll("[data-vspeed]").forEach(x=>x.classList.remove("active"));b.classList.add("active");voiceDraft.speed=Number(b.dataset.vspeed);});
+  }
+}
+
+function fmtDuration(sec){
+  sec=Math.max(0,Math.floor(sec||0));
+  return Math.floor(sec/60)+":"+String(sec%60).padStart(2,"0");
+}
+
+function drawVoiceDraftCanvas(){
+  if(!voiceDraft) return;
+  const canvas=document.getElementById("voiceDraftCanvas");
+  if(!canvas)return;
+  const ctx=canvas.getContext("2d");
+  const dpr=devicePixelRatio||1;
+  const w=canvas.clientWidth||canvas.parentElement?.clientWidth||420;
+  canvas.width=w*dpr;canvas.height=54*dpr;ctx.scale(dpr,dpr);
+  ctx.clearRect(0,0,w,54);
+  const grad=ctx.createLinearGradient(0,0,w,0);grad.addColorStop(0,"var(--accent)");grad.addColorStop(.5,"var(--accent-2)");grad.addColorStop(1,"var(--accent-light)");
+  ctx.strokeStyle=grad;ctx.lineWidth=2;ctx.shadowColor="var(--accent-light)";ctx.shadowBlur=7;
+  const peaks=voiceDraft.peaks||[];
+  const gap=w/Math.max(1,peaks.length);
+  for(let i=0;i<peaks.length;i++){const h=4+peaks[i]*38;ctx.beginPath();ctx.moveTo(i*gap+gap/2,27-h/2);ctx.lineTo(i*gap+gap/2,27+h/2);ctx.stroke();}
+}
+
+let voicePreviewAudio=null;
+function previewVoiceDraft(){
+  if(!voiceDraft)return;
+  if(voicePreviewAudio){voicePreviewAudio.pause();voicePreviewAudio=null;}
+  voicePreviewAudio=new Audio(voiceDraft.url);
+  voicePreviewAudio.playbackRate=voiceDraft.speed||1;
+  voicePreviewAudio.currentTime=voiceDraft.start||0;
+  voicePreviewAudio.play().catch(()=>{});
+  const end=voiceDraft.end||voicePreviewAudio.duration;
+  const timer=setInterval(()=>{if(voicePreviewAudio.currentTime>=end){voicePreviewAudio.pause();clearInterval(timer);}},50);
+}
+
+function confirmVoiceDraft(){
+  if(!voiceDraft)return;
+  const meta={duration:voiceDraft.end||voiceDraft.duration,peaks:voiceDraft.peaks};
+  sendVoiceMessage(voiceDraft.file,meta);
+  cancelAttachment();
 }
 
 window.toggleReactionPicker = toggleReactionPicker;
