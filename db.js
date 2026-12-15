@@ -185,6 +185,7 @@ addColumnIfMissing("users", "bot_enabled", "INTEGER DEFAULT 1");
 addColumnIfMissing("users", "bot_updated_at", "INTEGER");
 addColumnIfMissing("users", "bot_token", "TEXT");
 addColumnIfMissing("users", "bot_api", "INTEGER DEFAULT 0");
+addColumnIfMissing("users", "bot_builtin", "TEXT");
 
 addColumnIfMissing("messages", "type", "TEXT DEFAULT 'text'");
 addColumnIfMissing("messages", "media_url", "TEXT");
@@ -197,6 +198,7 @@ addColumnIfMissing("messages", "reply_to", "INTEGER");
 addColumnIfMissing("messages", "group_id", "INTEGER");
 addColumnIfMissing("messages", "bot_error", "INTEGER DEFAULT 0");
 addColumnIfMissing("messages", "markup", "TEXT");
+addColumnIfMissing("messages", "media_meta", "TEXT");
 addColumnIfMissing("messages", "forwarded_from", "INTEGER");
 addColumnIfMissing("messages", "forwarded_name", "TEXT");
 

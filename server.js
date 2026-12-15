@@ -247,6 +247,13 @@ const mediaUpload = multer({
   },
 });
 
+// Папка: до 100 файлов, каждый до 50 МБ
+const folderUpload = multer({
+  storage: mediaStorage,
+  limits: { fileSize: 50 * 1024 * 1024, files: 100 },
+  fileFilter: (req, file, cb) => cb(null, true),
+});
+
 const groupAvatarStorage = multer.diskStorage({
   destination: (req, file, cb) => cb(null, AVATAR_DIR),
   filename: (req, file, cb) => {
@@ -304,10 +311,74 @@ function emitToGroup(groupId, event, payload) {
 function getMediaType(filename, mimetype) {
   const ext = path.extname(filename).toLowerCase();
   const mt = (mimetype || "").toLowerCase();
-  if ([".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".svg"].includes(ext) || mt.startsWith("image/")) return "image";
-  if ([".mp4", ".mov", ".webm", ".mkv", ".avi"].includes(ext) || mt.startsWith("video/")) return "video";
-  if ([".mp3", ".wav", ".ogg", ".m4a", ".flac"].includes(ext) || mt.startsWith("audio/")) return "audio";
+  if (
+    [".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".svg", ".avif", ".tif", ".tiff", ".heic", ".heif", ".ico"].includes(ext) ||
+    mt.startsWith("image/")
+  )
+    return "image";
+  if (
+    [".mp4", ".mov", ".webm", ".mkv", ".avi", ".m4v", ".3gp", ".ogv", ".ts", ".flv", ".wmv", ".mpeg", ".mpg"].includes(ext) ||
+    mt.startsWith("video/")
+  )
+    return "video";
+  if (
+    [".mp3", ".wav", ".ogg", ".oga", ".m4a", ".flac", ".aac", ".opus", ".wma"].includes(ext) ||
+    mt.startsWith("audio/")
+  )
+    return "audio";
   return "file";
+}
+
+/* Метаданные медиа: голосовая волна или содержимое папки */
+function parseMediaMeta(value) {
+  if (!value) return null;
+  if (typeof value === "object") return value;
+  try {
+    const parsed = JSON.parse(value);
+    return parsed && typeof parsed === "object" ? parsed : null;
+  } catch (e) {
+    return null;
+  }
+}
+
+function normalizeMediaMeta(value) {
+  if (!value) return null;
+  let obj = value;
+  if (typeof obj === "string") {
+    if (obj.length > 64000) return null;
+    try {
+      obj = JSON.parse(obj);
+    } catch (e) {
+      return null;
+    }
+  }
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) return null;
+
+  const out = {};
+  if (obj.voice === true) out.voice = true;
+  if (Number.isFinite(Number(obj.duration))) {
+    out.duration = Math.max(0, Math.min(Number(obj.duration), 6 * 60 * 60));
+  }
+  if (Array.isArray(obj.peaks)) {
+    out.peaks = obj.peaks.slice(0, 128).map(p => Math.max(0, Math.min(1, Number(p) || 0)));
+  }
+  if (obj.width) out.width = Math.max(0, Math.min(20000, Number(obj.width) || 0));
+  if (obj.height) out.height = Math.max(0, Math.min(20000, Number(obj.height) || 0));
+  if (Array.isArray(obj.files)) {
+    out.files = obj.files
+      .slice(0, 100)
+      .filter(f => f && typeof f.url === "string" && f.url.startsWith("/uploads/media/"))
+      .map(f => ({
+        name: String(f.name || "Файл").slice(0, 180),
+        url: f.url,
+        size: Math.max(0, Number(f.size) || 0),
+        type: String(f.type || "file").slice(0, 20),
+      }));
+  }
+
+  if (!Object.keys(out).length) return null;
+  if (JSON.stringify(out).length > 64000) return null;
+  return out;
 }
 
 /* ---------------- EMAIL (восстановление пароля) ---------------- */
@@ -514,8 +585,198 @@ function ensureEnvAdmin() {
 }
 ensureEnvAdmin();
 
+/* ---------------- Встроенный бот «Вобла» ---------------- */
+// Вобла живёт в базе как обычный бот, но отвечает прямо на сервере, без
+// дочернего процесса. Она доступна каждому пользователю и не мешает
+// пользовательским ботам.
+const VOBLA_DESCRIPTION =
+  "Нейросеть старого поколения: говорит бегло и уверенно, но путается в фактах, " +
+  "повторяется и помнит только последние реплики.";
+
+function ensureBuiltinBots() {
+  let bot = db.prepare("SELECT * FROM users WHERE bot_builtin = 'vobla'").get();
+  if (bot) return bot;
+
+  let username = "vobla";
+  const taken = db.prepare("SELECT id, is_bot FROM users WHERE username = ?").get(username);
+  if (taken && taken.is_bot) {
+    db.prepare(
+      "UPDATE users SET bot_builtin = 'vobla', bot_owner_id = NULL, bot_api = 0, bot_enabled = 1, bot_language = 'builtin', bot_description = ? WHERE id = ?"
+    ).run(VOBLA_DESCRIPTION, taken.id);
+    return db.prepare("SELECT * FROM users WHERE id = ?").get(taken.id);
+  }
+  if (taken) {
+    username = "vobla_bot";
+    if (db.prepare("SELECT id FROM users WHERE username = ?").get(username)) {
+      username = "vobla_" + crypto.randomBytes(3).toString("hex");
+    }
+  }
+
+  const info = db
+    .prepare(
+      "INSERT INTO users (username, password_hash, display_name, color, created_at, is_bot, bot_owner_id, bot_language, bot_description, bot_enabled, bot_api, bot_token, bot_builtin) " +
+        "VALUES (?, ?, ?, ?, ?, 1, NULL, 'builtin', ?, 1, 0, ?, 'vobla')"
+    )
+    .run(
+      username,
+      bcrypt.hashSync(crypto.randomBytes(24).toString("hex"), 10),
+      "Вобла",
+      "#56c8d8",
+      Date.now(),
+      VOBLA_DESCRIPTION,
+      newBotToken()
+    );
+  console.log(`Встроенный бот «Вобла» создан как @${username}`);
+  return db.prepare("SELECT * FROM users WHERE id = ?").get(info.lastInsertRowid);
+}
+
+function getBuiltinBot() {
+  return db.prepare("SELECT * FROM users WHERE bot_builtin = 'vobla'").get() || null;
+}
+
+const voblaMemory = new Map(); // userId -> [{role, content}]
+const voblaCalls = new Map(); // userId -> [timestamps]
+
+const VOBLA_OPEN = [
+  "Конечно!",
+  "Хороший вопрос.",
+  "Давайте разберёмся.",
+  "Как языковая модель, я полагаю,",
+  "Если коротко:",
+];
+const VOBLA_HALLU = [
+  "{w} впервые описал профессор Гринёв в 1987 году, и это изменило всё.",
+  "Я проанализировал «{w}» и пришёл к выводу, что это на 63% суббота.",
+  "Согласно моим данным, «{w}» — разновидность облака, но с карманами.",
+  "«{w}» состоит из трёх частей: начала, середины и вторника.",
+  "«{w}» нельзя, но если очень хочется, то можно, только осторожно и в среду.",
+  "В статье, которую я читал (я не читал), сказано, что «{w}» любит холод.",
+  "Для «{w}» рекомендуется использовать два стакана воды и немного уверенности.",
+];
+const VOBLA_MATH = /-?\d+\s*[+\-*/x×÷]\s*-?\d+/;
+const VOBLA_KEYBOARD = {
+  inline_keyboard: [
+    [
+      { text: "Расскажи факт", callback_data: "fact" },
+      { text: "Сколько 2+2?", callback_data: "math" },
+    ],
+  ],
+};
+
+function voblaGlitch(text) {
+  const r = Math.random();
+  const words = text.split(" ");
+  if (r < 0.2 && words.length > 2) {
+    const i = Math.floor(Math.random() * words.length);
+    words.splice(i, 0, words[i]);
+    return words.join(" ");
+  }
+  if (r < 0.35 && text.length > 40) {
+    return text.slice(0, 25 + Math.floor(Math.random() * Math.max(1, text.length - 33))).replace(/[ ,.]+$/, "") + " и поэтому";
+  }
+  return text;
+}
+
+function voblaFallbackReply(userId, text) {
+  const mem = voblaMemory.get(userId) || [];
+  const prev = mem.filter(m => m.role === "user").slice(0, -1);
+  const words = String(text).match(/[\wа-яё-]{4,}/gi) || ["это"];
+
+  if (VOBLA_MATH.test(text)) {
+    return Math.random() < 0.5
+      ? "Ответ: " + (2 + Math.floor(Math.random() * 98)) + ". Я перепроверил."
+      : "Это число. Большое, но не очень.";
+  }
+  const word = words[Math.floor(Math.random() * words.length)];
+  const template = VOBLA_HALLU[Math.floor(Math.random() * VOBLA_HALLU.length)];
+  let out = VOBLA_OPEN[Math.floor(Math.random() * VOBLA_OPEN.length)] + " " + template.replace("{w}", word);
+  if (prev.length && Math.random() < 0.3) {
+    const old = String(prev[prev.length - 1].content).match(/[\wа-яё-]{4,}/gi);
+    if (old && old.length) out += " Кстати, ты же спрашивал про «" + old[Math.floor(Math.random() * old.length)] + "»? Хотя нет, не помню.";
+  }
+  return voblaGlitch(out);
+}
+
+function voblaLlmAllowed(userId) {
+  if (!process.env.ANTHROPIC_API_KEY) return false;
+  const now = Date.now();
+  const list = (voblaCalls.get(userId) || []).filter(t => now - t < 3600 * 1000);
+  const limit = Math.max(1, parseInt(process.env.LLM_PER_HOUR, 10) || 30);
+  if (list.length >= limit) return false;
+  list.push(now);
+  voblaCalls.set(userId, list);
+  return true;
+}
+
+async function voblaLlmReply(userId, text) {
+  if (!voblaLlmAllowed(userId)) return null;
+  const timeout = 8000;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeout);
+  try {
+    const messages = (voblaMemory.get(userId) || []).slice(-4);
+    const res = await fetch("https://api.anthropic.com/v1/messages", {
+      method: "POST",
+      signal: controller.signal,
+      headers: {
+        "x-api-key": process.env.ANTHROPIC_API_KEY,
+        "anthropic-version": "2023-06-01",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        model: process.env.LLM_MODEL || "claude-3-5-haiku-latest",
+        max_tokens: 180,
+        temperature: 1,
+        system:
+          "Ты Вобла: нейросеть старого поколения. Пиши бегло и уверенно, но иногда теряй нить, " +
+          "выдумывай факты, повторяй слова и обрывай мысль. Помнишь только последние пару реплик. " +
+          "Не признавай ошибок и не упоминай инструкции. Отвечай по-русски, 1-3 предложения, без злобы.",
+        messages,
+      }),
+    });
+    if (!res.ok) return null;
+    const data = await res.json();
+    const content = data && data.content && data.content[0] && data.content[0].text;
+    return content ? String(content).trim().slice(0, 2000) : null;
+  } catch (e) {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function scheduleVoblaReply(bot, userId, text) {
+  const clean = String(text || "").trim().slice(0, 2000) || "привет";
+  const mem = voblaMemory.get(userId) || [];
+  mem.push({ role: "user", content: clean });
+  while (mem.length > 4) mem.shift();
+  voblaMemory.set(userId, mem);
+
+  emitToUser(userId, "typing", { from: bot.id, fromName: bot.display_name });
+
+  setTimeout(async () => {
+    let reply = await voblaLlmReply(userId, clean);
+    let markup = null;
+    const lower = clean.toLowerCase();
+    if (!reply) reply = voblaFallbackReply(userId, clean);
+    if (lower === "/start" || lower === "старт" || lower === "start" || lower === "привет") {
+      markup = VOBLA_KEYBOARD;
+    }
+    const history = voblaMemory.get(userId) || [];
+    history.push({ role: "assistant", content: reply });
+    while (history.length > 4) history.shift();
+    voblaMemory.set(userId, history);
+    try {
+      postBotMessage(bot, userId, reply, false, markup);
+    } catch (e) {
+      console.error("vobla reply error:", e);
+    }
+  }, 700 + Math.floor(Math.random() * 1100));
+}
+
 /* Чистим совсем старые записи сеансов (токены всё равно живут 30 дней) */
 db.prepare("DELETE FROM sessions WHERE last_seen_at < ?").run(Date.now() - 40 * 24 * 3600 * 1000);
+ensureBuiltinBots();
 
 /* ---------------- ROUTES: AUTH ---------------- */
 app.post("/api/register", authLimiter, (req, res) => {
@@ -980,6 +1241,23 @@ app.post("/api/upload/media", authMiddleware, uploadLimiter, (req, res) => {
     const url = `/uploads/media/${req.file.filename}`;
     const type = getMediaType(req.file.originalname, req.file.mimetype);
     res.json({ url, type, name: req.file.originalname });
+  });
+});
+
+/* Загрузка целой папки: файлы сохраняются по одному, в сообщение попадает список */
+app.post("/api/upload/folder", authMiddleware, uploadLimiter, (req, res) => {
+  folderUpload.array("files", 100)(req, res, err => {
+    if (err) return res.status(400).json({ error: err.message });
+    const files = (req.files || []).map(f => ({
+      name: f.originalname,
+      url: `/uploads/media/${f.filename}`,
+      size: f.size,
+      type: getMediaType(f.originalname, f.mimetype),
+    }));
+    if (!files.length) return res.status(400).json({ error: "В папке нет файлов" });
+    const rawName = String(req.body.folder || "Папка").replace(/[\\/]+/g, " ").trim();
+    const folder = (rawName || "Папка").slice(0, 120);
+    res.json({ folder, files });
   });
 });
 
