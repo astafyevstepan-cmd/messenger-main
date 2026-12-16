@@ -1182,7 +1182,13 @@ async function openChat(conv){
       attachFile.addEventListener("change", handleAttachFile);
       const attachBtn=document.querySelector(".attach-btn");
       if(attachBtn){
-        attachBtn.onclick=e=>{e.preventDefault(); toggleAttachmentMenu();};
+        attachBtn.onclick=e=>{
+          // Клик по самому input (в том числе программный из меню) не перехватываем,
+          // иначе preventDefault отменяет открытие системного выбора файла.
+          if(e.target===attachFile) return;
+          e.preventDefault();
+          toggleAttachmentMenu();
+        };
         attachBtn.style.cursor="pointer";
       }
       const menu=ensureAttachmentMenu();
@@ -1572,7 +1578,14 @@ function scrollToMessage(id){
 let attachmentMenu = null;
 
 function ensureAttachmentMenu(){
-  if(attachmentMenu) return attachmentMenu;
+  if(attachmentMenu){
+    // После перерисовки окна чата меню остаётся в памяти, но выпадает из DOM.
+    if(!attachmentMenu.isConnected){
+      const cw=document.getElementById("chatWindow");
+      (cw||document.body).appendChild(attachmentMenu);
+    }
+    return attachmentMenu;
+  }
   const menu=document.createElement("div");
   menu.className="attach-menu hidden";
   menu.id="attachMenu";
