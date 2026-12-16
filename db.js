@@ -156,6 +156,32 @@ CREATE TABLE IF NOT EXISTS bot_callback_queries (
   created_at INTEGER NOT NULL
 );
 
+/* ---------------- Обучение встроенного бота «Вобла» ---------------- */
+CREATE TABLE IF NOT EXISTS vobla_memory (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id INTEGER NOT NULL,
+  kind TEXT NOT NULL DEFAULT 'fact',
+  content TEXT NOT NULL,
+  weight INTEGER NOT NULL DEFAULT 1,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  UNIQUE(user_id, kind, content)
+);
+
+CREATE INDEX IF NOT EXISTS idx_vobla_memory_user
+  ON vobla_memory(user_id, kind, weight DESC, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS vobla_profile (
+  user_id INTEGER PRIMARY KEY,
+  messages_count INTEGER NOT NULL DEFAULT 0,
+  total_length INTEGER NOT NULL DEFAULT 0,
+  questions INTEGER NOT NULL DEFAULT 0,
+  exclamations INTEGER NOT NULL DEFAULT 0,
+  positive_feedback INTEGER NOT NULL DEFAULT 0,
+  negative_feedback INTEGER NOT NULL DEFAULT 0,
+  updated_at INTEGER NOT NULL DEFAULT 0
+);
+
 /* ---------------- Автоудаление, личная корзина, отложенные сообщения ---------------- */
 CREATE TABLE IF NOT EXISTS chat_settings (
   chat_key TEXT PRIMARY KEY,

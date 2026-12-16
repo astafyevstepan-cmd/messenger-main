@@ -211,6 +211,8 @@ function deleteUserAccount(userId) {
     db.prepare("DELETE FROM bot_callback_queries WHERE user_id = ?").run(userId);
     db.prepare("DELETE FROM message_trash WHERE user_id = ?").run(userId);
     db.prepare("DELETE FROM scheduled_messages WHERE from_user = ?").run(userId);
+    db.prepare("DELETE FROM vobla_memory WHERE user_id = ?").run(userId);
+    db.prepare("DELETE FROM vobla_profile WHERE user_id = ?").run(userId);
     db.prepare("DELETE FROM users WHERE id = ?").run(userId);
   });
   tx();
@@ -988,16 +990,327 @@ const VOBLA_KEYBOARD = {
     ],
   ],
 };
+const VOBLA_FEEDBACK_ROW = [
+  { text: "Полезно", callback_data: "fb:good" },
+  { text: "Мимо", callback_data: "fb:bad" },
+];
 
-function voblaGlitch(text) {
+const VOBLA_STOPWORDS = new Set([
+  "это", "этот", "эта", "эти", "тот", "та", "те", "там", "тут", "здесь",
+  "сейчас", "потом", "тоже", "также", "просто", "вообще", "кстати", "очень",
+  "можно", "нельзя", "будет", "будут", "было", "были", "быть", "есть",
+  "меня", "тебя", "мне", "тебе", "нами", "вами", "себя", "себе", "собой",
+  "мой", "моя", "мое", "мои", "твой", "твоя", "твое", "твои", "наш", "наша",
+  "наше", "наши", "ваш", "ваша", "ваше", "ваши", "его", "ему", "ее", "ней",
+  "ним", "них", "она", "они", "оно", "мы", "вы", "ты", "он", "я",
+  "что", "чтобы", "как", "где", "когда", "почему", "зачем", "какой", "какая",
+  "какие", "который", "которая", "которые", "если", "или", "но", "да", "нет",
+  "для", "при", "без", "над", "под", "про", "через", "между", "после", "перед",
+  "около", "все", "весь", "вся", "только", "еще", "уже", "даже",
+  "привет", "пока", "спасибо", "пожалуйста", "вобла",
+  "думаю", "думаешь", "знаю", "знаешь", "скажи", "сказать", "расскажи",
+  "рассказать", "хочешь", "хочу", "можешь", "будешь", "делаешь", "делать",
+  "говоришь", "говорить", "помнишь", "помнить", "запомни", "запомнила",
+  "зовут", "живу", "живешь", "работаю", "работаешь", "учусь", "учишься",
+  "люблю", "любишь", "обожаю", "ненавижу", "боюсь", "мечтаю",
+]);
+
+function voblaNormalize(value) {
+  return String(value || "")
+    .toLowerCase()
+    .replace(/ё/g, "е")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function voblaKeyboard(extra) {
+  const rows = extra && Array.isArray(extra.inline_keyboard) ? extra.inline_keyboard.slice(0, 7) : [];
+  rows.push(VOBLA_FEEDBACK_ROW.map(btn => Object.assign({}, btn)));
+  return { inline_keyboard: rows };
+}
+
+function voblaProfile(userId) {
+  return db.prepare("SELECT * FROM vobla_profile WHERE user_id = ?").get(userId) || null;
+}
+
+function voblaTrimMemories(userId) {
+  const facts = db
+    .prepare("SELECT id FROM vobla_memory WHERE user_id = ? AND kind != 'topic' ORDER BY updated_at DESC, weight DESC")
+    .all(userId);
+  facts.slice(40).forEach(row => db.prepare("DELETE FROM vobla_memory WHERE id = ?").run(row.id));
+
+  const topics = db
+    .prepare("SELECT id FROM vobla_memory WHERE user_id = ? AND kind = 'topic' ORDER BY weight DESC, updated_at DESC")
+    .all(userId);
+  topics.slice(20).forEach(row => db.prepare("DELETE FROM vobla_memory WHERE id = ?").run(row.id));
+}
+
+function voblaRemember(userId, kind, content) {
+  let clean = String(content || "").replace(/\s+/g, " ").trim().replace(/[.!?]+$/, "");
+  if (kind === "topic") clean = voblaNormalize(clean);
+  clean = clean.slice(0, kind === "topic" ? 60 : 200);
+  if (!clean) return null;
+
+  const rows = db
+    .prepare("SELECT id, content FROM vobla_memory WHERE user_id = ? AND kind = ?")
+    .all(userId, kind);
+  const existing = rows.find(row => String(row.content).toLowerCase() === clean.toLowerCase());
+  const now = Date.now();
+  if (existing) {
+    db.prepare("UPDATE vobla_memory SET content = ?, weight = weight + 1, updated_at = ? WHERE id = ?").run(
+      clean,
+      now,
+      existing.id
+    );
+  } else {
+    if (kind === "fact") {
+      const singlePrefixes = [
+        "тебя зовут ",
+        "тебе ",
+        "ты живёшь в ",
+        "ты из ",
+        "ты работаешь ",
+        "ты учишься ",
+        "ты мечтаешь о ",
+        "ты боишься ",
+      ];
+      const lower = clean.toLowerCase();
+      const prefix = singlePrefixes.find(item => lower.startsWith(item));
+      if (prefix) {
+        rows
+          .filter(row => String(row.content).toLowerCase().startsWith(prefix))
+          .forEach(row => db.prepare("DELETE FROM vobla_memory WHERE id = ?").run(row.id));
+      }
+    }
+    db.prepare(
+      "INSERT INTO vobla_memory (user_id, kind, content, weight, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)"
+    ).run(userId, kind, clean, now, now);
+  }
+  voblaTrimMemories(userId);
+  return clean;
+}
+
+function voblaExtractMemories(text) {
+  const raw = String(text || "").trim();
+  const found = [];
+  const push = (kind, content) => {
+    if (content) found.push({ kind, content });
+  };
+
+  const explicit = raw.match(/^(?:запомни|не забудь)(?:\s*,?\s*что)?[\s:,-]*(.+)$/i);
+  if (explicit) {
+    const content = explicit[1].replace(/\s+/g, " ").trim().replace(/[.!?]+$/, "").slice(0, 200);
+    if (content) push("fact", content);
+    return found;
+  }
+
+  const name = raw.match(
+    /(?:^|[^А-Яа-яЁёA-Za-z])(?:меня зовут|мо[её] имя)\s*[-—:]?\s*([A-Za-zА-Яа-яЁё-]{2,30}(?:\s+[A-Za-zА-Яа-яЁё-]{2,30})?)/i
+  );
+  if (name) push("fact", `тебя зовут ${name[1].trim()}`);
+
+  const age = raw.match(/(?:^|[^А-Яа-яЁёA-Za-z])мне\s+(\d{1,2})\s*(?:лет|год[а]?)(?![А-Яа-яЁёA-Za-z])/i);
+  if (age) push("fact", `тебе ${age[1]}`);
+
+  const city = raw.match(/(?:^|[^А-Яа-яЁёA-Za-z])я живу в\s+([^.,!?;]{2,60})/i);
+  if (city) push("fact", `ты живёшь в ${city[1].trim()}`);
+
+  const from = raw.match(/(?:^|[^А-Яа-яЁёA-Za-z])я из\s+([^.,!?;]{2,60})/i);
+  if (from) push("fact", `ты из ${from[1].trim()}`);
+
+  const like = raw.match(/(?:^|[^А-Яа-яЁёA-Za-z])я\s+(люблю|обожаю|не люблю|ненавижу)\s+([^.,!?;]{2,80})/i);
+  if (like) {
+    const positive = /^(люблю|обожаю)$/i.test(like[1]);
+    push("preference", `ты ${positive ? "любишь" : "не любишь"} ${like[2].trim()}`);
+  }
+
+  const work = raw.match(/(?:^|[^А-Яа-яЁёA-Za-z])я работаю\s+([^.,!?;]{2,80})/i);
+  if (work) push("fact", `ты работаешь ${work[1].trim()}`);
+
+  const study = raw.match(/(?:^|[^А-Яа-яЁёA-Za-z])я учусь\s+([^.,!?;]{2,80})/i);
+  if (study) push("fact", `ты учишься ${study[1].trim()}`);
+
+  const have = raw.match(/(?:^|[^А-Яа-яЁёA-Za-z])у меня есть\s+([^.,!?;]{2,80})/i);
+  if (have) push("fact", `у тебя есть ${have[1].trim()}`);
+
+  const dream = raw.match(/(?:^|[^А-Яа-яЁёA-Za-z])я мечтаю о\s+([^.,!?;]{2,80})/i);
+  if (dream) push("fact", `ты мечтаешь о ${dream[1].trim()}`);
+
+  const fear = raw.match(/(?:^|[^А-Яа-яЁёA-Za-z])я боюсь\s+([^.,!?;]{2,80})/i);
+  if (fear) push("fact", `ты боишься ${fear[1].trim()}`);
+
+  return found;
+}
+
+function voblaLearnTopics(userId, text) {
+  const words = voblaNormalize(text).match(/[a-zа-я0-9-]{5,}/g) || [];
+  const seen = new Set();
+  words.forEach(word => {
+    if (seen.has(word) || VOBLA_STOPWORDS.has(word) || /^\d+$/.test(word)) return;
+    seen.add(word);
+    if (seen.size <= 12) voblaRemember(userId, "topic", word);
+  });
+}
+
+function voblaTouchProfile(userId, text) {
+  const value = String(text || "");
+  db.prepare(
+    `INSERT INTO vobla_profile (user_id, messages_count, total_length, questions, exclamations, updated_at)
+     VALUES (?, 1, ?, ?, ?, ?)
+     ON CONFLICT(user_id) DO UPDATE SET
+       messages_count = messages_count + 1,
+       total_length = total_length + excluded.total_length,
+       questions = questions + excluded.questions,
+       exclamations = exclamations + excluded.exclamations,
+       updated_at = excluded.updated_at`
+  ).run(userId, value.length, /\?/.test(value) ? 1 : 0, /!/.test(value) ? 1 : 0, Date.now());
+}
+
+function voblaLearnFromMessage(userId, text) {
+  const explicit = /^(?:запомни|не забудь)(?:\s|,|:|$)/i.test(String(text || "").trim());
+  voblaTouchProfile(userId, text);
+  const learned = [];
+  voblaExtractMemories(text).forEach(item => {
+    const saved = voblaRemember(userId, item.kind, item.content);
+    if (saved) learned.push({ kind: item.kind, content: saved });
+  });
+  voblaLearnTopics(userId, text);
+  return { learned, explicit };
+}
+
+function voblaStyleInfo(userId) {
+  const profile = voblaProfile(userId);
+  const count = profile ? profile.messages_count : 0;
+  const avg = count ? profile.total_length / count : 0;
+  const excited = count ? profile.exclamations / count > 0.3 : false;
+  let label = "обычный";
+  if (count >= 3) {
+    if (excited) label = "эмоциональный";
+    else if (avg > 120) label = "подробный";
+    else if (avg < 25) label = "краткий";
+  }
+  return {
+    label,
+    avg,
+    count,
+    careful: !!profile && profile.negative_feedback > profile.positive_feedback + 1,
+  };
+}
+
+function voblaMemorySnapshot(userId) {
+  const facts = db
+    .prepare(
+      "SELECT content FROM vobla_memory WHERE user_id = ? AND kind != 'topic' ORDER BY weight DESC, updated_at DESC LIMIT 12"
+    )
+    .all(userId)
+    .map(row => row.content);
+  const topics = db
+    .prepare(
+      "SELECT content, weight FROM vobla_memory WHERE user_id = ? AND kind = 'topic' AND weight >= 2 ORDER BY weight DESC, updated_at DESC LIMIT 8"
+    )
+    .all(userId);
+  return { facts, topics, style: voblaStyleInfo(userId) };
+}
+
+function voblaMemoryReply(userId) {
+  const snapshot = voblaMemorySnapshot(userId);
+  const parts = [];
+  if (snapshot.facts.length) {
+    parts.push("Вот что я помню о тебе:");
+    snapshot.facts.slice(0, 10).forEach(fact => parts.push("• " + fact));
+  }
+  if (snapshot.topics.length) {
+    if (parts.length) parts.push("");
+    parts.push(
+      "Чаще всего ты говоришь про: " +
+        snapshot.topics
+          .slice(0, 5)
+          .map(topic => "«" + topic.content + "»")
+          .join(", ") +
+        "."
+    );
+  }
+  if (!parts.length) {
+    return "Пока я о тебе почти ничего не знаю. Скажи «запомни, что...» или просто расскажи о себе — я постараюсь запомнить.";
+  }
+  parts.push("");
+  parts.push("Скажи «забудь всё», если захочешь очистить память.");
+  return parts.join("\n");
+}
+
+function voblaLearnedReply(learned) {
+  const unique = [];
+  const seen = new Set();
+  learned.forEach(item => {
+    const key = item.content.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      unique.push(item.content);
+    }
+  });
+  return "Запомнила: " + unique.slice(0, 3).join("; ") + ". Буду делать вид, что это надолго.";
+}
+
+function voblaForget(userId) {
+  db.transaction(() => {
+    db.prepare("DELETE FROM vobla_memory WHERE user_id = ?").run(userId);
+    db.prepare("DELETE FROM vobla_profile WHERE user_id = ?").run(userId);
+  })();
+  voblaMemory.delete(userId);
+  voblaCalls.delete(userId);
+}
+
+function voblaDetectCommand(text) {
+  const value = voblaNormalize(text).replace(/[?!.,]+$/g, "").trim();
+  if (!value) return null;
+  if (
+    value === "/forget" ||
+    value === "/reset" ||
+    value === "забудь" ||
+    value === "забудь все" ||
+    value === "забудь обо мне" ||
+    value === "очисти память" ||
+    value === "удали память" ||
+    value.startsWith("забудь ")
+  ) {
+    return "forget";
+  }
+  if (
+    value === "/memory" ||
+    value === "/memories" ||
+    value === "что ты помнишь" ||
+    value === "что ты знаешь обо мне" ||
+    value === "что ты обо мне знаешь" ||
+    value === "покажи память" ||
+    value === "твоя память" ||
+    value.startsWith("что ты помнишь")
+  ) {
+    return "memory";
+  }
+  return null;
+}
+
+function voblaRecordFeedback(userId, good) {
+  db.prepare(
+    `INSERT INTO vobla_profile (user_id, positive_feedback, negative_feedback, updated_at)
+     VALUES (?, ?, ?, ?)
+     ON CONFLICT(user_id) DO UPDATE SET
+       positive_feedback = positive_feedback + excluded.positive_feedback,
+       negative_feedback = negative_feedback + excluded.negative_feedback,
+       updated_at = excluded.updated_at`
+  ).run(userId, good ? 1 : 0, good ? 0 : 1, Date.now());
+}
+
+function voblaGlitch(text, userId) {
+  const style = voblaStyleInfo(userId);
   const r = Math.random();
   const words = text.split(" ");
-  if (r < 0.2 && words.length > 2) {
+  if (r < (style.careful ? 0.08 : 0.2) && words.length > 2) {
     const i = Math.floor(Math.random() * words.length);
     words.splice(i, 0, words[i]);
     return words.join(" ");
   }
-  if (r < 0.35 && text.length > 40) {
+  if (r < (style.careful ? 0.16 : 0.35) && text.length > 40) {
     return text.slice(0, 25 + Math.floor(Math.random() * Math.max(1, text.length - 33))).replace(/[ ,.]+$/, "") + " и поэтому";
   }
   return text;
@@ -1007,12 +1320,20 @@ function voblaFallbackReply(userId, text) {
   const mem = voblaMemory.get(userId) || [];
   const prev = mem.filter(m => m.role === "user").slice(0, -1);
   const words = String(text).match(/[\wа-яё-]{4,}/gi) || ["это"];
+  const snapshot = voblaMemorySnapshot(userId);
+  const style = snapshot.style;
 
   if (VOBLA_MATH.test(text)) {
+    if (style.careful) return "Я не уверена в точном ответе. Лучше перепроверить на калькуляторе.";
     return Math.random() < 0.5
       ? "Ответ: " + (2 + Math.floor(Math.random() * 98)) + ". Я перепроверил."
       : "Это число. Большое, но не очень.";
   }
+  if (style.careful) {
+    const word = words[Math.floor(Math.random() * words.length)];
+    return `Не уверена, но «${word}» звучит важно. Расскажи чуть подробнее?`;
+  }
+
   const word = words[Math.floor(Math.random() * words.length)];
   const template = VOBLA_HALLU[Math.floor(Math.random() * VOBLA_HALLU.length)];
   let out = VOBLA_OPEN[Math.floor(Math.random() * VOBLA_OPEN.length)] + " " + template.replace("{w}", word);
@@ -1020,7 +1341,14 @@ function voblaFallbackReply(userId, text) {
     const old = String(prev[prev.length - 1].content).match(/[\wа-яё-]{4,}/gi);
     if (old && old.length) out += " Кстати, ты же спрашивал про «" + old[Math.floor(Math.random() * old.length)] + "»? Хотя нет, не помню.";
   }
-  return voblaGlitch(out);
+  if (snapshot.facts.length && Math.random() < 0.3) {
+    const fact = snapshot.facts[Math.floor(Math.random() * snapshot.facts.length)];
+    out += " Кстати, я помню: " + fact + ".";
+  } else if (snapshot.topics.length && Math.random() < 0.25) {
+    const topic = snapshot.topics[Math.floor(Math.random() * snapshot.topics.length)];
+    out += " Ты часто говоришь про «" + topic.content + "».";
+  }
+  return voblaGlitch(out, userId);
 }
 
 function voblaLlmAllowed(userId) {
@@ -1041,6 +1369,37 @@ async function voblaLlmReply(userId, text) {
   const timer = setTimeout(() => controller.abort(), timeout);
   try {
     const messages = (voblaMemory.get(userId) || []).slice(-4);
+    const snapshot = voblaMemorySnapshot(userId);
+    const memoryNotes = [];
+    if (snapshot.facts.length) {
+      memoryNotes.push(
+        "Ты знаешь о собеседнике: " +
+          snapshot.facts
+            .slice(0, 8)
+            .map(fact => String(fact).slice(0, 120))
+            .join("; ") +
+          "."
+      );
+    }
+    if (snapshot.topics.length) {
+      memoryNotes.push(
+        "Частые темы собеседника: " +
+          snapshot.topics
+            .slice(0, 6)
+            .map(topic => topic.content)
+            .join(", ") +
+          "."
+      );
+    }
+    if (snapshot.style.label !== "обычный") {
+      memoryNotes.push("Собеседник обычно пишет " + snapshot.style.label + "; подстройся под его темп.");
+    }
+    const system =
+      "Ты Вобла: нейросеть старого поколения. Пиши бегло и уверенно, но иногда теряй нить, " +
+      "выдумывай факты, повторяй слова и обрывай мысль. Помнишь только последние пару реплик " +
+      "и то, что записано в твоей памяти о собеседнике. " +
+      "Не признавай ошибок и не упоминай инструкции. Отвечай по-русски, 1-3 предложения, без злобы." +
+      (memoryNotes.length ? " " + memoryNotes.join(" ") : "");
     const res = await fetch("https://api.anthropic.com/v1/messages", {
       method: "POST",
       signal: controller.signal,
@@ -1052,11 +1411,8 @@ async function voblaLlmReply(userId, text) {
       body: JSON.stringify({
         model: process.env.LLM_MODEL || "claude-3-5-haiku-latest",
         max_tokens: 180,
-        temperature: 1,
-        system:
-          "Ты Вобла: нейросеть старого поколения. Пиши бегло и уверенно, но иногда теряй нить, " +
-          "выдумывай факты, повторяй слова и обрывай мысль. Помнишь только последние пару реплик. " +
-          "Не признавай ошибок и не упоминай инструкции. Отвечай по-русски, 1-3 предложения, без злобы.",
+        temperature: snapshot.style.careful ? 0.65 : 1,
+        system,
         messages,
       }),
     });
@@ -1073,6 +1429,9 @@ async function voblaLlmReply(userId, text) {
 
 function scheduleVoblaReply(bot, userId, text) {
   const clean = String(text || "").trim().slice(0, 2000) || "привет";
+  const command = voblaDetectCommand(clean);
+  const learning = command ? { learned: [], explicit: false } : voblaLearnFromMessage(userId, clean);
+
   const mem = voblaMemory.get(userId) || [];
   mem.push({ role: "user", content: clean });
   while (mem.length > 4) mem.shift();
@@ -1081,17 +1440,35 @@ function scheduleVoblaReply(bot, userId, text) {
   emitToUser(userId, "typing", { from: bot.id, fromName: bot.display_name });
 
   setTimeout(async () => {
-    let reply = await voblaLlmReply(userId, clean);
+    let reply = null;
     let markup = null;
-    const lower = clean.toLowerCase();
-    if (!reply) reply = voblaFallbackReply(userId, clean);
-    if (lower === "/start" || lower === "старт" || lower === "start" || lower === "привет") {
-      markup = VOBLA_KEYBOARD;
+    if (command === "memory") {
+      reply = voblaMemoryReply(userId);
+      markup = voblaKeyboard(null);
+    } else if (command === "forget") {
+      voblaForget(userId);
+      reply = "Готово. Я забыла всё, что знала о тебе. Начинаем с чистого листа.";
+      markup = voblaKeyboard(null);
+    } else if (learning.explicit && learning.learned.length) {
+      reply = voblaLearnedReply(learning.learned);
+      markup = voblaKeyboard(null);
+    } else {
+      reply = await voblaLlmReply(userId, clean);
+      if (!reply) reply = voblaFallbackReply(userId, clean);
+      const lower = clean.toLowerCase();
+      if (lower === "/start" || lower === "старт" || lower === "start" || lower === "привет") {
+        markup = voblaKeyboard(VOBLA_KEYBOARD);
+      } else {
+        markup = voblaKeyboard(null);
+      }
     }
-    const history = voblaMemory.get(userId) || [];
-    history.push({ role: "assistant", content: reply });
-    while (history.length > 4) history.shift();
-    voblaMemory.set(userId, history);
+
+    if (command !== "forget") {
+      const history = voblaMemory.get(userId) || [];
+      history.push({ role: "assistant", content: reply });
+      while (history.length > 4) history.shift();
+      voblaMemory.set(userId, history);
+    }
     try {
       postBotMessage(bot, userId, reply, false, markup);
     } catch (e) {
@@ -3348,6 +3725,14 @@ app.post("/api/messages/:id/press", authMiddleware, (req, res) => {
   if (!bot) return res.status(400).json({ error: "Это не сообщение бота" });
 
   if (bot.bot_builtin === "vobla") {
+    if (data === "fb:good" || data === "fb:bad") {
+      const good = data === "fb:good";
+      voblaRecordFeedback(req.user.id, good);
+      return res.json({
+        ok: true,
+        toast: good ? "Вобла учла: ответ понравился" : "Вобла учла: ответ не понравился",
+      });
+    }
     const question = { fact: "расскажи интересный факт", math: "сколько будет 2+2?" }[data] || "привет";
     scheduleVoblaReply(bot, req.user.id, question);
     return res.json({ ok: true, toast: "Вобла думает…" });

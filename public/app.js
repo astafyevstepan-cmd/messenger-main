@@ -2733,10 +2733,11 @@ if(forwardModal){
 /* ===================== КНОПКИ БОТА ===================== */
 async function pressBotButton(messageId, data){
   try{
-    await apiFetch(`/api/messages/${messageId}/press`, {
+    const res = await apiFetch(`/api/messages/${messageId}/press`, {
       method: "POST",
       body: JSON.stringify({ data }),
     });
+    if(res && res.toast) showToast(res.toast);
   }catch(err){
     showToast(err.message);
   }
