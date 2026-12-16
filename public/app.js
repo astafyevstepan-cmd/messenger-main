@@ -68,6 +68,68 @@ function initThemeControls(){
 }
 loadThreeToneTheme();
 initThemeControls();
+
+/* ===================== ВНЕШНИЙ ВИД ЧАТА ===================== */
+const APPEARANCE_KEY = "messengerAppearance";
+const APPEARANCE_DEFAULTS = { bubble: 1, radius: 1, spacing: 1, background: 0 };
+const APPEARANCE_LABELS = {
+  bubble: ["Классический", "Пузыри", "Плоский"],
+  radius: ["Малый", "Средний", "Большой"],
+  spacing: ["Плотно", "Обычно", "Просторно"],
+  background: ["Без фона", "Точки", "Сияние"],
+};
+const APPEARANCE_BUBBLE = ["classic", "bubbles", "flat"];
+const APPEARANCE_BG = ["none", "dots", "aurora"];
+const APPEARANCE_RADIUS = ["8px", "18px", "26px"];
+const APPEARANCE_SPACING = ["3px", "7px", "14px"];
+let appearance = Object.assign({}, APPEARANCE_DEFAULTS);
+try{
+  const saved = JSON.parse(localStorage.getItem(APPEARANCE_KEY) || "{}");
+  if(saved && typeof saved === "object") appearance = Object.assign(appearance, saved);
+}catch(e){}
+
+function clampAppearance(value){
+  return Math.max(0, Math.min(2, parseInt(value, 10) || 0));
+}
+
+function applyAppearance(persist){
+  const bubble = clampAppearance(appearance.bubble);
+  const radius = clampAppearance(appearance.radius);
+  const spacing = clampAppearance(appearance.spacing);
+  const background = clampAppearance(appearance.background);
+  const root = document.documentElement;
+  document.body.dataset.bubbleStyle = APPEARANCE_BUBBLE[bubble];
+  document.body.dataset.chatBg = APPEARANCE_BG[background];
+  root.style.setProperty("--bubble-radius", APPEARANCE_RADIUS[radius]);
+  root.style.setProperty("--msg-gap", APPEARANCE_SPACING[spacing]);
+  if(persist){
+    try{ localStorage.setItem(APPEARANCE_KEY, JSON.stringify(appearance)); }catch(e){}
+  }
+}
+
+function initAppearanceControls(){
+  const bind = (prop, inputId) => {
+    const input = document.getElementById(inputId);
+    const label = document.getElementById(inputId + "Value");
+    if(!input) return;
+    input.value = clampAppearance(appearance[prop]);
+    const sync = () => {
+      appearance[prop] = clampAppearance(input.value);
+      if(label) label.textContent = APPEARANCE_LABELS[prop][appearance[prop]];
+      applyAppearance(true);
+    };
+    input.addEventListener("input", sync);
+    if(label) label.textContent = APPEARANCE_LABELS[prop][appearance[prop]];
+  };
+  bind("bubble", "appearanceBubble");
+  bind("radius", "appearanceRadius");
+  bind("spacing", "appearanceSpacing");
+  bind("background", "appearanceBackground");
+}
+
+applyAppearance(false);
+initAppearanceControls();
+
 let currentUser = null;
 let socket = null;
 let activeChatKey = null;   // "u:<id>" — личный чат, "g:<id>" — группа
@@ -80,7 +142,24 @@ let pendingFolder = null; // { folder, files }
 let voiceDraft = null; // { blob, file, url, duration, peaks }
 let replyingTo = null; // сообщение, на которое отвечаем (из messagesCache)
 let pinnedMessage = null;
-const drafts = {}; // chatKey -> черновик
+const DRAFTS_KEY = "messengerDrafts";
+const drafts = (() => {
+  try {
+    const saved = JSON.parse(localStorage.getItem(DRAFTS_KEY) || "{}");
+    return saved && typeof saved === "object" ? saved : {};
+  } catch (e) {
+    return {};
+  }
+})();
+function persistDrafts(){
+  try { localStorage.setItem(DRAFTS_KEY, JSON.stringify(drafts)); } catch (e) {}
+}
+function setDraft(key, value){
+  if(!key) return;
+  if(value && value.trim()) drafts[key] = value;
+  else delete drafts[key];
+  persistDrafts();
+}
 let activeForwardMessage = null;
 let recording = null;
 let recordingChunks = [];
@@ -88,6 +167,25 @@ const onlineUsers = new Set(); // id пользователей, которые 
 
 function chatKey(type, id){
   return (type === "group" ? "g:" : "u:") + id;
+}
+function serverChatKey(){
+  if(!activeChat) return null;
+  if(activeChat.type === "group") return "g:" + activeChat.id;
+  if(!currentUser) return null;
+  const a = currentUser.id, b = activeChat.id;
+  return "u:" + Math.min(a, b) + ":" + Math.max(a, b);
+}
+function clientKeyFromServerKey(key){
+  if(!key) return null;
+  if(String(key).startsWith("g:")) return key;
+  const parts = String(key).split(":");
+  if(parts.length === 3){
+    const a = parseInt(parts[1], 10);
+    const b = parseInt(parts[2], 10);
+    if(currentUser && a === currentUser.id) return "u:" + b;
+    if(currentUser && b === currentUser.id) return "u:" + a;
+  }
+  return key;
 }
 function isGroupChat(){
   return !!activeChat && activeChat.type === "group";
@@ -381,6 +479,13 @@ const ICONS = {
   sad: `<circle cx="12" cy="12" r="9"/><path d="M7 16c1-1.5 2.6-2.3 5-2.3s4 .8 5 2.3"/><path d="M8 9.5h.01M16 9.5h.01"/>`,
   fire: `<path d="M12 21c4 0 6.5-2.5 6.5-6 0-2.6-1.6-4.7-3.2-6.4-.8 1.6-1.9 2.5-3 2.8.4-3-1.2-5.3-3-6.9.2 2.8-1.8 4.5-3.2 6.6A7 7 0 0 0 4.5 15c0 3.5 3 6 7.5 6z"/><path d="M12 21c-1.8 0-3-1.3-3-3 0-1.4.8-2.5 1.7-3.5.3 1 1 1.7 1.8 2 .1-1.4 1-2.6 1.8-3.4.2 1.3.7 2.2 1.3 3 .3.5.4 1.3.4 1.9 0 1.7-1.2 3-3 3z"/>`,
   copy: `<rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1"/>`,
+  clock: `<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>`,
+  archive: `<rect x="2" y="4" width="20" height="5" rx="1"/><path d="M4 9v10a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1V9M10 13h4"/>`,
+  bell: `<path d="M18 8a6 6 0 1 0-12 0c0 7-3 8-3 8h18s-3-1-3-8"/><path d="M13.7 21a2 2 0 0 1-3.4 0"/>`,
+  bellOff: `<path d="M18 8a6 6 0 0 0-9.3-5M6 9c0 7-3 8-3 8h14M3 3l18 18"/><path d="M13.7 21a2 2 0 0 1-3.4 0"/>`,
+  restore: `<path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/>`,
+  palette: `<circle cx="12" cy="12" r="9"/><circle cx="8" cy="9" r="1.2" fill="currentColor" stroke="none"/><circle cx="12" cy="7" r="1.2" fill="currentColor" stroke="none"/><circle cx="16" cy="9" r="1.2" fill="currentColor" stroke="none"/><path d="M12 21a3 3 0 0 1 0-6h1a2 2 0 0 0 0-4"/>`,
+  at: `<circle cx="12" cy="12" r="4"/><path d="M16 8v5a3 3 0 0 0 6 0v-1a10 10 0 1 0-3.9 7.9"/>`,
 };
 
 function icon(name, cls){
@@ -404,20 +509,49 @@ function reactionIcon(key){
 }
 
 const CHAT_PREFS_KEY = "messengerChatPrefs";
-let chatPrefs = { pinned: [], muted: [] };
+let chatPrefs = { pinned: [], muted: [], archived: [], notify: {} };
 try{
   const saved = JSON.parse(localStorage.getItem(CHAT_PREFS_KEY) || "{}");
   chatPrefs = {
     pinned: Array.isArray(saved.pinned) ? saved.pinned : [],
     muted: Array.isArray(saved.muted) ? saved.muted : [],
+    archived: Array.isArray(saved.archived) ? saved.archived : [],
+    notify: saved.notify && typeof saved.notify === "object" ? saved.notify : {},
   };
 }catch(e){}
 
+const NOTIFY_MODES = ["all", "mentions", "none"];
 function saveChatPrefs(){
   localStorage.setItem(CHAT_PREFS_KEY, JSON.stringify(chatPrefs));
 }
+function chatNotifyMode(key){
+  const mode = chatPrefs.notify[key];
+  if(NOTIFY_MODES.includes(mode)) return mode;
+  return chatPrefs.muted.includes(key) ? "none" : "all";
+}
+function notifyModeLabel(mode){
+  return mode === "none" ? "Выключены" : mode === "mentions" ? "Только упоминания" : "Все сообщения";
+}
+function cycleChatNotify(key){
+  const next = NOTIFY_MODES[(NOTIFY_MODES.indexOf(chatNotifyMode(key)) + 1) % NOTIFY_MODES.length];
+  chatPrefs.notify[key] = next;
+  chatPrefs.muted = chatPrefs.muted.filter(k => k !== key);
+  if(next === "none") chatPrefs.muted.push(key);
+  saveChatPrefs();
+  renderChatList();
+  return next;
+}
 function isChatPinned(key){ return chatPrefs.pinned.includes(key); }
-function isChatMuted(key){ return chatPrefs.muted.includes(key); }
+function isChatMuted(key){ return chatNotifyMode(key) === "none"; }
+function isChatArchived(key){ return chatPrefs.archived.includes(key); }
+function toggleChatArchive(key){
+  const list = chatPrefs.archived;
+  const index = list.indexOf(key);
+  if(index === -1) list.push(key); else list.splice(index, 1);
+  saveChatPrefs();
+  renderChatList();
+  return index === -1;
+}
 function toggleChatPref(kind, key){
   const list = chatPrefs[kind];
   const index = list.indexOf(key);
@@ -778,9 +912,16 @@ function connectSocket(){
     else loadConversations();
 
     if(isIncoming){
-      if(!isChatMuted(key)) playMessageSound();
+      const mode = chatNotifyMode(key);
+      const haystack = String(msg.text || "").toLowerCase();
+      const mentionTags = [currentUser && currentUser.username, currentUser && currentUser.displayName]
+        .filter(Boolean)
+        .map(tag => String(tag).toLowerCase());
+      const mention = mentionTags.some(tag => haystack.includes("@" + tag) || haystack.includes(tag));
+      const shouldAlert = mode === "all" || (mode === "mentions" && mention);
+      if(shouldAlert) playMessageSound();
       // У ботов могут быть сотни строк вывода — рабочий стол не спамим
-      if(!msg.isBot && !isChatMuted(key) && (document.hidden || activeChatKey !== key)) notifyNewMessage(msg);
+      if(shouldAlert && !msg.isBot && (document.hidden || activeChatKey !== key)) notifyNewMessage(msg);
     }
   });
 
@@ -823,6 +964,41 @@ function connectSocket(){
     }
     if(activeChatKey) renderMessages(activeChatKey);
     loadConversations();
+  });
+
+  socket.on("messages_expired", ({ chatKey: key, ids }) => {
+    if(!key || !Array.isArray(ids)) return;
+    const clientKey = clientKeyFromServerKey(key);
+    if(messagesCache[clientKey]){
+      messagesCache[clientKey] = messagesCache[clientKey].filter(m => !ids.includes(m.id));
+    }
+    if(activeChatKey === clientKey) renderMessages(clientKey);
+    loadConversations();
+  });
+
+  socket.on("message_restored", ({ message }) => {
+    if(!message || !message.id) return;
+    const key = message.groupId
+      ? chatKey("group", message.groupId)
+      : chatKey("user", message.from === currentUser.id ? message.to : message.from);
+    if(!messagesCache[key]) messagesCache[key] = [];
+    const index = messagesCache[key].findIndex(m => m.id === message.id);
+    if(index === -1) messagesCache[key].push(message);
+    else messagesCache[key][index] = message;
+    if(activeChatKey === key) renderMessages(key);
+    loadConversations();
+  });
+
+  socket.on("trash_changed", () => {
+    if(chatListTab === "trash") renderTrashList();
+  });
+
+  socket.on("scheduled_changed", () => {
+    refreshChatOptionsScheduled();
+  });
+
+  socket.on("chat_settings_changed", ({ chatKey: key, autoDeleteSeconds }) => {
+    if(activeChatKey === clientKeyFromServerKey(key)) currentAutoDeleteSeconds = autoDeleteSeconds || 0;
   });
 
   socket.on("message_updated", msg => {
@@ -917,6 +1093,28 @@ function connectSocket(){
 const chatListEl = document.getElementById("chatList");
 const searchInput = document.getElementById("searchInput");
 let searchMode = false;
+let chatListTab = "all"; // all | archive | trash
+const sidebarTabsEl = document.getElementById("sidebarTabs");
+
+function setChatListTab(tab){
+  clearTimeout(searchDebounce);
+  chatListTab = tab || "all";
+  searchMode = false;
+  searchInput.value = "";
+  if(sidebarTabsEl){
+    sidebarTabsEl.querySelectorAll(".sidebar-tab").forEach(btn => {
+      btn.classList.toggle("active", btn.dataset.tab === chatListTab);
+    });
+  }
+  if(chatListTab === "trash") renderTrashList();
+  else renderChatList();
+}
+
+if(sidebarTabsEl){
+  sidebarTabsEl.querySelectorAll(".sidebar-tab").forEach(btn => {
+    btn.onclick = () => setChatListTab(btn.dataset.tab);
+  });
+}
 
 async function loadConversations(){
   try{
@@ -986,13 +1184,18 @@ async function refreshActiveGroup(){
 }
 
 function renderChatList(){
+  if(chatListTab === "trash") return;
   searchMode = false;
   chatListEl.innerHTML = "";
-  if(conversations.length === 0){
-    chatListEl.innerHTML = `<div class="chat-list-empty">У вас пока нет чатов. Найдите пользователя через поиск выше или создайте группу</div>`;
+  const archivedTab = chatListTab === "archive";
+  const source = conversations.filter(c => archivedTab ? isChatArchived(c.key) : !isChatArchived(c.key));
+  if(source.length === 0){
+    chatListEl.innerHTML = archivedTab
+      ? `<div class="chat-list-empty">В архиве пока нет чатов. Откройте настройки чата и выберите «В архив».</div>`
+      : `<div class="chat-list-empty">У вас пока нет чатов. Найдите пользователя через поиск выше или создайте группу</div>`;
     return;
   }
-  conversations.forEach(c=>{
+  source.forEach(c=>{
     const item = document.createElement("div");
     item.className = "chat-item" + (activeChatKey===c.key ? " active":"");
     item.onclick = () => openChat(c);
@@ -1022,9 +1225,10 @@ function renderChatList(){
 
     const infoDiv = document.createElement("div");
     infoDiv.className = "chat-info";
+    const notify = chatNotifyMode(c.key);
     infoDiv.innerHTML = `
       <div class="row1">
-        <span class="name">${isChatPinned(c.key) ? `<span class="chat-pin">${icon("pin")}</span>` : ""}${escapeHtml(c.displayName)}</span>
+        <span class="name">${isChatPinned(c.key) ? `<span class="chat-pin">${icon("pin")}</span>` : ""}${notify === "none" ? `<span class="chat-pin chat-mute-icon">${icon("bellOff")}</span>` : ""}${escapeHtml(c.displayName)}</span>
         <span class="time">${c.lastTime ? fmtTime(c.lastTime) : ""}</span>
       </div>
       <div class="row2">
@@ -1039,11 +1243,99 @@ function renderChatList(){
   });
 }
 
+function pluralMessages(n){
+  const mod10 = n % 10;
+  const mod100 = n % 100;
+  if(mod10 === 1 && mod100 !== 11) return "сообщение";
+  if(mod10 >= 2 && mod10 <= 4 && (mod100 < 10 || mod100 >= 20)) return "сообщения";
+  return "сообщений";
+}
+
+async function renderTrashList(){
+  searchMode = false;
+  chatListEl.innerHTML = `<div class="chat-list-empty">Загрузка корзины...</div>`;
+  try{
+    const items = await apiFetch("/api/trash");
+    if(chatListTab !== "trash") return;
+    if(!items.length){
+      chatListEl.innerHTML = `<div class="chat-list-empty">Корзина пуста. Удалённые сообщения хранятся здесь, пока вы не восстановите их или не удалите навсегда.</div>`;
+      return;
+    }
+    const head = document.createElement("div");
+    head.className = "trash-head";
+    head.innerHTML = `<span>${items.length} ${pluralMessages(items.length)}</span><button type="button" class="trash-clear">Очистить</button>`;
+    head.querySelector(".trash-clear").onclick = async () => {
+      if(!confirm("Удалить все сообщения из корзины навсегда?")) return;
+      try{
+        await apiFetch("/api/trash", { method: "DELETE" });
+        renderTrashList();
+      }catch(err){ showToast(err.message); }
+    };
+    chatListEl.appendChild(head);
+
+    items.forEach(item => {
+      const msg = item.message || {};
+      const el = document.createElement("div");
+      el.className = "trash-item";
+      const title = msg.chatTitle || item.chatKey || "Чат";
+      const preview = msg.type && msg.type !== "text" ? (msg.mediaName || "Вложение") : (msg.text || "Без текста");
+      el.innerHTML = `
+        <div class="trash-item-top">
+          <span class="trash-item-chat">${escapeHtml(title)}</span>
+          <span class="trash-item-time">${fmtTime(item.createdAt)}</span>
+        </div>
+        <div class="trash-item-text">${escapeHtml(preview)}</div>
+        <div class="trash-item-foot">
+          <span class="trash-item-scope">${item.scope === "everyone" ? "Удалено у всех" : "Удалено у вас"}</span>
+          <span class="trash-item-actions">
+            <button type="button" class="trash-action" data-action="restore" title="Восстановить" aria-label="Восстановить">${icon("restore")}</button>
+            <button type="button" class="trash-action danger" data-action="purge" title="Удалить навсегда" aria-label="Удалить навсегда">${icon("trash")}</button>
+          </span>
+        </div>`;
+
+      el.querySelector('[data-action="restore"]').onclick = async e => {
+        e.stopPropagation();
+        try{
+          const res = await apiFetch(`/api/trash/${item.id}/restore`, { method: "POST" });
+          showToast("Сообщение восстановлено");
+          if(res.chatKey && res.message){
+            const clientKey = clientKeyFromServerKey(res.chatKey);
+            if(!messagesCache[clientKey]) messagesCache[clientKey] = [];
+            const idx = messagesCache[clientKey].findIndex(m => m.id === res.message.id);
+            if(idx === -1) messagesCache[clientKey].push(res.message);
+            else messagesCache[clientKey][idx] = res.message;
+            if(activeChatKey === clientKey) renderMessages(clientKey);
+          }
+          await loadConversations();
+          renderTrashList();
+        }catch(err){ showToast(err.message); }
+      };
+
+      el.querySelector('[data-action="purge"]').onclick = async e => {
+        e.stopPropagation();
+        if(!confirm("Удалить это сообщение из корзины навсегда?")) return;
+        try{
+          await apiFetch(`/api/trash/${item.id}`, { method: "DELETE" });
+          renderTrashList();
+        }catch(err){ showToast(err.message); }
+      };
+
+      chatListEl.appendChild(el);
+    });
+  }catch(err){
+    chatListEl.innerHTML = `<div class="chat-list-empty">${escapeHtml(err.message)}</div>`;
+  }
+}
+
 let searchDebounce;
 searchInput.addEventListener("input", e=>{
   clearTimeout(searchDebounce);
   const q = e.target.value.trim();
-  if(!q){ renderChatList(); return; }
+  if(!q){
+    if(chatListTab === "trash") renderTrashList();
+    else renderChatList();
+    return;
+  }
   searchDebounce = setTimeout(()=> doSearch(q), 300);
 });
 
@@ -1086,7 +1378,7 @@ const chatWindowEl = document.getElementById("chatWindow");
 async function openChat(conv){
   if(activeChatKey){
     const oldInput = document.getElementById("msgInput");
-    if(oldInput) drafts[activeChatKey] = oldInput.value;
+    if(oldInput) setDraft(activeChatKey, oldInput.value);
   }
   const type = conv.type || "user";
   activeChatKey = chatKey(type, conv.id);
@@ -1149,7 +1441,8 @@ async function openChat(conv){
       </label>
       <button type="button" class="tool-btn" id="pollBtn" title="Создать опрос" aria-label="Создать опрос">${icon("poll")}</button>`}
       <textarea id="msgInput" rows="1" placeholder="${isBot ? "Введите строку в stdin бота..." : "Написать сообщение..."}"></textarea>
-      ${isBot ? "" : `<button type="button" class="tool-btn mic-btn" id="micBtn" title="Голосовое сообщение" aria-label="Голосовое сообщение">${icon("mic")}</button>`}
+      ${isBot ? "" : `<button type="button" class="tool-btn mic-btn" id="micBtn" title="Голосовое сообщение" aria-label="Голосовое сообщение">${icon("mic")}</button>
+      <button type="button" class="tool-btn" id="scheduleBtn" title="Отправить позже" aria-label="Отправить позже">${icon("clock")}</button>`}
       <button class="send-btn" id="sendBtn" title="Отправить" aria-label="Отправить">${icon("send")}</button>
     </div>
   `;
@@ -1169,7 +1462,7 @@ async function openChat(conv){
     }
   });
   input.addEventListener("input", ()=>{
-    drafts[activeChatKey] = input.value;
+    setDraft(activeChatKey, input.value);
     autoGrowInput(input);
     if(!socket || isBot) return;
     if(isGroupChat()) socket.emit("typing", { groupId: activeChat.id });
@@ -1196,6 +1489,8 @@ async function openChat(conv){
       if(folderBtn) folderBtn.onclick=openFolderPicker;
       document.getElementById("pollBtn").onclick=openPollModal;
       document.getElementById("micBtn").onclick=toggleVoiceRecording;
+      const scheduleBtn=document.getElementById("scheduleBtn");
+      if(scheduleBtn) scheduleBtn.onclick=openScheduleModal;
     const stopRecBtn = document.getElementById("recordingStopBtn");
     if(stopRecBtn) stopRecBtn.onclick = stopVoiceRecording;
   }
@@ -1816,7 +2111,7 @@ async function sendMessage(){
       cancelAttachment();
       cancelReply();
       input.value = "";
-      drafts[activeChatKey] = "";
+      setDraft(activeChatKey, "");
       autoGrowInput(input);
     }catch(err){
       alert("Ошибка загрузки файла: " + err.message);
@@ -1835,7 +2130,7 @@ async function sendMessage(){
   }, isGroupChat() ? { groupId: activeChat.id } : { to: activeChat.id }));
   playMessageSentSound();
   input.value = "";
-  drafts[activeChatKey] = "";
+  setDraft(activeChatKey, "");
   autoGrowInput(input);
   cancelReply();
 }
@@ -2110,37 +2405,130 @@ async function unpinCurrent(){
 const chatOptionsModal = document.getElementById("chatOptionsModal");
 const chatOptionsBody = document.getElementById("chatOptionsBody");
 
-function openChatOptions(){
+let currentAutoDeleteSeconds = 0;
+let currentScheduledItems = [];
+
+function fmtDateTime(ts){
+  const d = new Date(ts);
+  return d.toLocaleDateString("ru-RU", { day: "numeric", month: "short" }) + ", " + fmtTime(ts);
+}
+
+function scheduleRowHtml(item){
+  const preview = item.text || item.mediaName || "Вложение";
+  return `<div class="scheduled-row">
+    <div class="scheduled-row-main">
+      <span class="scheduled-time">${fmtDateTime(item.sendAt)}</span>
+      <span class="scheduled-text">${escapeHtml(preview)}</span>
+    </div>
+    <button type="button" class="trash-action danger" data-id="${item.id}" title="Отменить" aria-label="Отменить">${icon("x")}</button>
+  </div>`;
+}
+
+function renderScheduledSection(items){
+  currentScheduledItems = items || [];
+  const box = document.getElementById("scheduledSection");
+  if(!box) return;
+  if(!currentScheduledItems.length){
+    box.innerHTML = `<div class="chat-option-section-title">Отложенные сообщения</div><div class="sessions-empty">Нет запланированных сообщений</div>`;
+    return;
+  }
+  box.innerHTML = `<div class="chat-option-section-title">Отложенные сообщения</div>` + currentScheduledItems.map(scheduleRowHtml).join("");
+  box.querySelectorAll("button[data-id]").forEach(btn => {
+    btn.onclick = async () => {
+      try{
+        await apiFetch(`/api/scheduled/${btn.dataset.id}`, { method: "DELETE" });
+        showToast("Отправка отменена");
+        refreshChatOptionsScheduled();
+      }catch(err){ showToast(err.message); }
+    };
+  });
+}
+
+async function refreshChatOptionsScheduled(){
+  if(!chatOptionsModal || chatOptionsModal.classList.contains("hidden") || !activeChatKey) return;
+  const apiKey = serverChatKey();
+  try{
+    const rows = await apiFetch("/api/scheduled");
+    renderScheduledSection((rows || []).filter(s => s.chatKey === apiKey));
+  }catch(e){}
+}
+
+async function openChatOptions(){
   if(!chatOptionsModal || !activeChat) return;
   const key = activeChatKey;
+  const apiKey = serverChatKey();
   const pinned = isChatPinned(key);
-  const muted = isChatMuted(key);
+  const notify = chatNotifyMode(key);
+  const archived = isChatArchived(key);
+  const notifyIcon = notify === "none" ? "bellOff" : notify === "mentions" ? "at" : "bell";
+  const intervals = [[0,"Выключено"],[60,"1 минута"],[3600,"1 час"],[86400,"1 день"],[604800,"7 дней"],[2592000,"30 дней"]];
   chatOptionsBody.innerHTML = `
     <button type="button" class="chat-option-row" id="optPin">
       <span>${icon("pin")}<span>Закрепить чат</span></span>
       <span class="chat-option-state">${pinned ? "Да" : "Нет"}</span>
     </button>
-    <button type="button" class="chat-option-row" id="optMute">
-      <span>${icon("ban")}<span>Без звука и уведомлений</span></span>
-      <span class="chat-option-state">${muted ? "Да" : "Нет"}</span>
+    <button type="button" class="chat-option-row" id="optNotify">
+      <span>${icon(notifyIcon)}<span>Уведомления</span></span>
+      <span class="chat-option-state">${notifyModeLabel(notify)}</span>
     </button>
+    <button type="button" class="chat-option-row" id="optArchive">
+      <span>${icon("archive")}<span>${archived ? "Вернуть из архива" : "В архив"}</span></span>
+    </button>
+    <label class="chat-option-row chat-option-select">
+      <span>${icon("clock")}<span>Автоудаление</span></span>
+      <select id="optAutoDelete">${intervals.map(([v,l]) => `<option value="${v}">${l}</option>`).join("")}</select>
+    </label>
     <button type="button" class="chat-option-row" id="optSearch">
       <span>${icon("search")}<span>Поиск в чате</span></span>
     </button>
+    <div class="chat-option-section" id="scheduledSection">
+      <div class="chat-option-section-title">Отложенные сообщения</div>
+      <div class="sessions-empty">Загрузка...</div>
+    </div>
   `;
   chatOptionsModal.classList.remove("hidden");
   document.getElementById("optPin").onclick = () => {
     toggleChatPref("pinned", key);
     openChatOptions();
   };
-  document.getElementById("optMute").onclick = () => {
-    toggleChatPref("muted", key);
+  document.getElementById("optNotify").onclick = () => {
+    cycleChatNotify(key);
     openChatOptions();
+  };
+  document.getElementById("optArchive").onclick = () => {
+    const nowArchived = toggleChatArchive(key);
+    showToast(nowArchived ? "Чат в архиве" : "Чат возвращён из архива");
+    chatOptionsModal.classList.add("hidden");
   };
   document.getElementById("optSearch").onclick = () => {
     chatOptionsModal.classList.add("hidden");
     openChatSearch();
   };
+  const select = document.getElementById("optAutoDelete");
+  if(select){
+    select.value = String(currentAutoDeleteSeconds || 0);
+    select.onchange = async () => {
+      const ttl = parseInt(select.value, 10) || 0;
+      try{
+        await apiFetch(`/api/chats/${encodeURIComponent(apiKey)}/settings`, { method: "PATCH", body: JSON.stringify({ autoDeleteSeconds: ttl }) });
+        currentAutoDeleteSeconds = ttl;
+        showToast(ttl ? "Автоудаление включено" : "Автоудаление выключено");
+      }catch(err){
+        showToast(err.message);
+        select.value = String(currentAutoDeleteSeconds || 0);
+      }
+    };
+  }
+  try{
+    const [settings, rows] = await Promise.all([
+      apiFetch(`/api/chats/${encodeURIComponent(apiKey)}/settings`),
+      apiFetch("/api/scheduled"),
+    ]);
+    if(activeChatKey !== key || chatOptionsModal.classList.contains("hidden")) return;
+    currentAutoDeleteSeconds = settings.autoDeleteSeconds || 0;
+    if(select) select.value = String(currentAutoDeleteSeconds);
+    renderScheduledSection((rows || []).filter(s => s.chatKey === apiKey));
+  }catch(e){}
 }
 
 if(document.getElementById("closeChatOptionsBtn")){
@@ -2148,6 +2536,85 @@ if(document.getElementById("closeChatOptionsBtn")){
 }
 if(chatOptionsModal){
   chatOptionsModal.addEventListener("click", e => { if(e.target === chatOptionsModal) chatOptionsModal.classList.add("hidden"); });
+}
+
+/* ===================== ОТЛОЖЕННАЯ ОТПРАВКА ===================== */
+const scheduleModal = document.getElementById("scheduleModal");
+const scheduleDateInput = document.getElementById("scheduleDate");
+let scheduleDraft = null;
+
+function toLocalDateTimeValue(date){
+  const pad = n => String(n).padStart(2, "0");
+  return `${date.getFullYear()}-${pad(date.getMonth()+1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+function openScheduleModal(){
+  if(!scheduleModal || !activeChat) return;
+  const input = document.getElementById("msgInput");
+  const text = input ? input.value.trim() : "";
+  if(!text){ showToast("Сначала введите текст сообщения"); return; }
+  scheduleDraft = { text, replyTo: replyingTo ? replyingTo.id : null };
+  const preview = document.getElementById("schedulePreview");
+  if(preview) preview.textContent = text.length > 200 ? text.slice(0, 200) + "…" : text;
+  if(scheduleDateInput) scheduleDateInput.value = toLocalDateTimeValue(new Date(Date.now() + 10 * 60000));
+  const error = document.getElementById("scheduleError");
+  if(error) error.textContent = "";
+  scheduleModal.classList.remove("hidden");
+}
+
+async function confirmSchedule(){
+  if(!scheduleDraft || !activeChat || !scheduleDateInput) return;
+  const error = document.getElementById("scheduleError");
+  const when = scheduleDateInput.value ? new Date(scheduleDateInput.value).getTime() : NaN;
+  if(!Number.isFinite(when)){ if(error) error.textContent = "Выберите дату и время"; return; }
+  const now = Date.now();
+  if(when < now + 5000 || when > now + 30 * 86400000){
+    if(error) error.textContent = "Выберите время от 5 секунд до 30 дней";
+    return;
+  }
+  try{
+    await apiFetch("/api/scheduled", {
+      method: "POST",
+      body: JSON.stringify({
+        chatKey: serverChatKey(),
+        text: scheduleDraft.text,
+        type: "text",
+        replyTo: scheduleDraft.replyTo,
+        sendAt: when,
+      }),
+    });
+    const input = document.getElementById("msgInput");
+    if(input){ input.value = ""; autoGrowInput(input); }
+    setDraft(activeChatKey, "");
+    cancelReply();
+    scheduleModal.classList.add("hidden");
+    scheduleDraft = null;
+    showToast("Сообщение запланировано");
+  }catch(err){
+    if(error) error.textContent = err.message;
+  }
+}
+
+if(scheduleDateInput){
+  scheduleDateInput.min = toLocalDateTimeValue(new Date());
+}
+if(document.getElementById("closeScheduleBtn")){
+  document.getElementById("closeScheduleBtn").onclick = () => scheduleModal.classList.add("hidden");
+}
+if(document.getElementById("confirmScheduleBtn")){
+  document.getElementById("confirmScheduleBtn").onclick = confirmSchedule;
+}
+const scheduleQuick = document.getElementById("scheduleQuick");
+if(scheduleQuick){
+  scheduleQuick.querySelectorAll("button[data-min]").forEach(btn => {
+    btn.onclick = () => {
+      const mins = parseInt(btn.dataset.min, 10) || 10;
+      if(scheduleDateInput) scheduleDateInput.value = toLocalDateTimeValue(new Date(Date.now() + mins * 60000));
+    };
+  });
+}
+if(scheduleModal){
+  scheduleModal.addEventListener("click", e => { if(e.target === scheduleModal) scheduleModal.classList.add("hidden"); });
 }
 
 /* ===================== ПОИСК В ЧАТЕ ===================== */

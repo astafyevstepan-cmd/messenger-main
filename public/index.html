@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Messenger</title>
 <link rel="icon" href="/icon.svg" type="image/svg+xml">
-<link rel="stylesheet" href="style.css?v=15">
+<link rel="stylesheet" href="style.css?v=16">
 </head>
 <body>
 
@@ -96,6 +96,11 @@
     </div>
     <div class="search-box">
       <input type="text" id="searchInput" placeholder="Найти пользователя...">
+    </div>
+    <div class="sidebar-tabs" id="sidebarTabs">
+      <button type="button" class="sidebar-tab active" data-tab="all">Все чаты</button>
+      <button type="button" class="sidebar-tab" data-tab="archive">Архив</button>
+      <button type="button" class="sidebar-tab" data-tab="trash">Удалённые</button>
     </div>
     <div class="chat-list" id="chatList"></div>
   </div>
@@ -203,6 +208,28 @@
       </div>
       <button type="button" class="auth-btn" id="applyThemeBtn">Применить тему</button>
       <button type="button" class="danger-btn subtle" id="resetThemeBtn" style="margin-top:8px">Сбросить тему</button>
+
+      <hr class="modal-divider">
+
+      <h3>Внешний вид чата</h3>
+      <div class="appearance-grid">
+        <div class="appearance-row">
+          <div class="appearance-row-head"><span>Стиль сообщений</span><span class="appearance-value" id="appearanceBubbleValue"></span></div>
+          <input type="range" id="appearanceBubble" min="0" max="2" step="1">
+        </div>
+        <div class="appearance-row">
+          <div class="appearance-row-head"><span>Скругление</span><span class="appearance-value" id="appearanceRadiusValue"></span></div>
+          <input type="range" id="appearanceRadius" min="0" max="2" step="1">
+        </div>
+        <div class="appearance-row">
+          <div class="appearance-row-head"><span>Отступы между сообщениями</span><span class="appearance-value" id="appearanceSpacingValue"></span></div>
+          <input type="range" id="appearanceSpacing" min="0" max="2" step="1">
+        </div>
+        <div class="appearance-row">
+          <div class="appearance-row-head"><span>Фон чата</span><span class="appearance-value" id="appearanceBackgroundValue"></span></div>
+          <input type="range" id="appearanceBackground" min="0" max="2" step="1">
+        </div>
+      </div>
 
       <hr class="modal-divider">
 
@@ -417,6 +444,30 @@
   </div>
 </div>
 
+<!-- ============ SCHEDULE MESSAGE MODAL ============ -->
+<div class="modal-overlay hidden" id="scheduleModal">
+  <div class="modal-card">
+    <div class="modal-header">
+      <h2>Отложенное сообщение</h2>
+      <button class="modal-close" id="closeScheduleBtn" aria-label="Закрыть">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6L6 18M6 6l12 12"/></svg>
+      </button>
+    </div>
+    <div class="modal-body">
+      <div class="scheduled-preview" id="schedulePreview"></div>
+      <label class="field-label" for="scheduleDate">Дата и время отправки</label>
+      <input type="datetime-local" id="scheduleDate" class="schedule-date">
+      <div class="schedule-quick" id="scheduleQuick">
+        <button type="button" data-min="5">Через 5 минут</button>
+        <button type="button" data-min="60">Через час</button>
+        <button type="button" data-min="1440">Завтра</button>
+      </div>
+      <button type="button" class="auth-btn" id="confirmScheduleBtn">Запланировать</button>
+      <div class="auth-error" id="scheduleError"></div>
+    </div>
+  </div>
+</div>
+
 <!-- ============ ADMIN MODAL ============ -->
 <div class="modal-overlay hidden" id="adminModal">
   <div class="modal-card wide">
@@ -479,6 +530,6 @@
 </div>
 
 <script src="/socket.io/socket.io.js"></script>
-<script src="app.js?v=17"></script>
+<script src="app.js?v=18"></script>
 </body>
 </html>

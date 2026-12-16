@@ -127,6 +127,13 @@ function deleteUserAccount(userId) {
     .map(r => r.avatar_url);
 
   const tx = db.transaction(() => {
+    // Настройки чатов, где состоял пользователь (пока сообщения и группы ещё существуют)
+    db.prepare("DELETE FROM chat_settings WHERE updated_by = ?").run(userId);
+    db.prepare(
+      "DELETE FROM chat_settings WHERE chat_key IN (SELECT 'u:' || MIN(from_user, to_user) || ':' || MAX(from_user, to_user) FROM messages WHERE group_id IS NULL AND (from_user = ? OR to_user = ?))"
+    ).run(userId, userId);
+    db.prepare("DELETE FROM chat_settings WHERE chat_key IN (SELECT 'g:' || id FROM groups WHERE created_by = ?)").run(userId);
+
     // Боты пользователя
     for (const botId of ownedBots) {
       db.prepare(
@@ -202,6 +209,8 @@ function deleteUserAccount(userId) {
     db.prepare("DELETE FROM message_reactions WHERE user_id = ?").run(userId);
     db.prepare("DELETE FROM poll_votes WHERE user_id = ?").run(userId);
     db.prepare("DELETE FROM bot_callback_queries WHERE user_id = ?").run(userId);
+    db.prepare("DELETE FROM message_trash WHERE user_id = ?").run(userId);
+    db.prepare("DELETE FROM scheduled_messages WHERE from_user = ?").run(userId);
     db.prepare("DELETE FROM users WHERE id = ?").run(userId);
   });
   tx();
@@ -379,6 +388,323 @@ function normalizeMediaMeta(value) {
   if (!Object.keys(out).length) return null;
   if (JSON.stringify(out).length > 64000) return null;
   return out;
+}
+
+/* ---------------- АВТОУДАЛЕНИЕ, КОРЗИНА, ОТЛОЖЕННЫЕ ---------------- */
+
+const AUTO_DELETE_ALLOWED = new Set([0, 60, 3600, 86400, 604800, 2592000]);
+
+function chatKeyForPrivate(a, b) {
+  return "u:" + Math.min(a, b) + ":" + Math.max(a, b);
+}
+
+function parseChatKey(key) {
+  const match = String(key || "").match(/^([ug]):(\d+)(?::(\d+))?$/);
+  if (!match) return null;
+  if (match[1] === "g") return { type: "group", groupId: parseInt(match[2], 10) };
+  return {
+    type: "user",
+    a: parseInt(match[2], 10),
+    b: parseInt(match[3], 10),
+  };
+}
+
+function canAccessChatKey(key, userId) {
+  const parsed = parseChatKey(key);
+  if (!parsed) return false;
+  if (parsed.type === "group") return isGroupMember(parsed.groupId, userId);
+  return parsed.a === userId || parsed.b === userId;
+}
+
+function chatAutoDeleteSeconds(key) {
+  const row = db.prepare("SELECT auto_delete_seconds FROM chat_settings WHERE chat_key = ?").get(key);
+  return row ? Math.max(0, parseInt(row.auto_delete_seconds, 10) || 0) : 0;
+}
+
+function chatDeleteAt(key, now = Date.now()) {
+  const ttl = chatAutoDeleteSeconds(key);
+  return ttl > 0 ? now + ttl * 1000 : null;
+}
+
+function messagePurgedFor(messageId, userId) {
+  return !!db
+    .prepare("SELECT 1 FROM message_trash WHERE message_id = ? AND user_id = ? AND scope = 'me'")
+    .get(messageId, userId);
+}
+
+function saveMessageToTrash(msg, userId, scope) {
+  if (!msg) return;
+  const chatKey = messageChatKey(msg);
+  const snapshot = messageToPublic(msg, userId);
+  snapshot.chatKey = chatKey;
+  snapshot.chatTitle = chatDisplayNameFor(chatKey, userId);
+  snapshot.deletedScope = scope;
+  db.prepare(
+    `INSERT INTO message_trash (user_id, message_id, chat_key, scope, snapshot, created_at)
+     VALUES (?, ?, ?, ?, ?, ?)
+     ON CONFLICT(user_id, message_id) DO UPDATE SET
+       chat_key = excluded.chat_key,
+       scope = excluded.scope,
+       snapshot = excluded.snapshot,
+       created_at = excluded.created_at`
+  ).run(userId, msg.id, chatKey, scope, JSON.stringify(snapshot), Date.now());
+  emitToUser(userId, "trash_changed", {});
+}
+
+function trashRowToPublic(row) {
+  let snapshot = {};
+  try {
+    snapshot = JSON.parse(row.snapshot) || {};
+  } catch (e) {
+    snapshot = {};
+  }
+  return {
+    id: row.id,
+    messageId: row.message_id,
+    chatKey: row.chat_key,
+    scope: row.scope,
+    createdAt: row.created_at,
+    message: snapshot,
+  };
+}
+
+function restoreTrashRow(row, userId) {
+  const original = db.prepare("SELECT * FROM messages WHERE id = ?").get(row.message_id);
+  const snapshot = (() => {
+    try {
+      return JSON.parse(row.snapshot) || {};
+    } catch (e) {
+      return {};
+    }
+  })();
+
+  if (original) {
+    if (!canAccessMessage(original, userId)) return { error: 403 };
+
+    if (row.scope === "everyone") {
+      if (original.group_id) {
+        const role = getGroupRole(original.group_id, userId);
+        if (original.from_user !== userId && role !== "owner") return { error: 403 };
+      } else if (original.from_user !== userId) {
+        return { error: 403 };
+      }
+      db.transaction(() => {
+        db.prepare("UPDATE messages SET deleted_for_everyone = 0 WHERE id = ?").run(original.id);
+        db.prepare("DELETE FROM group_message_deletes WHERE message_id = ?").run(original.id);
+      })();
+    } else {
+      if (original.group_id) {
+        db.prepare("DELETE FROM group_message_deletes WHERE message_id = ? AND user_id = ?").run(
+          original.id,
+          userId
+        );
+      } else if (original.from_user === userId) {
+        db.prepare("UPDATE messages SET deleted_for_sender = 0 WHERE id = ?").run(original.id);
+      } else if (original.to_user === userId) {
+        db.prepare("UPDATE messages SET deleted_for_receiver = 0 WHERE id = ?").run(original.id);
+      }
+    }
+
+    const fresh = db.prepare("SELECT * FROM messages WHERE id = ?").get(original.id);
+    const restored = messageToPublic(fresh, userId);
+    const targets = row.scope === "everyone" ? chatParticipantIds(fresh) : [userId];
+    targets.forEach(uid => emitToUser(uid, "message_restored", { message: messageToPublic(fresh, uid) }));
+    return { message: restored, chatKey: messageChatKey(fresh) };
+  }
+
+  // Оригинал уже удалён безвозвратно (например, по таймеру автоудаления).
+  if (row.scope !== "everyone") return { error: 410 };
+
+  const parsed = parseChatKey(row.chat_key);
+  if (!parsed) return { error: 400 };
+  if (!canAccessChatKey(row.chat_key, userId)) return { error: 403 };
+
+  const now = Date.now();
+  const text = String(snapshot.text || "").slice(0, 2000);
+  const type = snapshot.type || "text";
+  const mediaUrl = snapshot.mediaUrl || null;
+  const mediaName = snapshot.mediaName || null;
+  const meta = snapshot.mediaMeta || null;
+  const deleteAt = chatDeleteAt(row.chat_key, now);
+
+  let info;
+  if (parsed.type === "group") {
+    info = db
+      .prepare(
+        "INSERT INTO messages (from_user, to_user, text, type, media_url, media_name, created_at, read, group_id, media_meta, delete_at) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)"
+      )
+      .run(userId, userId, text, type, mediaUrl, mediaName, now, parsed.groupId, meta ? JSON.stringify(meta) : null, deleteAt);
+  } else {
+    const toId = parsed.a === userId ? parsed.b : parsed.a;
+    info = db
+      .prepare(
+        "INSERT INTO messages (from_user, to_user, text, type, media_url, media_name, created_at, read, media_meta, delete_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+      )
+      .run(userId, toId, text, type, mediaUrl, mediaName, now, toId === userId ? 1 : 0, meta ? JSON.stringify(meta) : null, deleteAt);
+  }
+
+  const fresh = db.prepare("SELECT * FROM messages WHERE id = ?").get(info.lastInsertRowid);
+  chatParticipantIds(fresh).forEach(uid => emitToUser(uid, "new_message", messageToPublic(fresh, uid)));
+  return { message: messageToPublic(fresh, userId), chatKey: row.chat_key };
+}
+
+function chatDisplayNameFor(key, userId) {
+  const parsed = parseChatKey(key);
+  if (!parsed) return "Чат";
+  if (parsed.type === "group") {
+    const group = db.prepare("SELECT name FROM groups WHERE id = ?").get(parsed.groupId);
+    return group ? group.name : "Группа";
+  }
+  const otherId = parsed.a === userId ? parsed.b : parsed.a;
+  if (otherId === userId) return "Избранное";
+  const other = db.prepare("SELECT display_name FROM users WHERE id = ?").get(otherId);
+  return other ? other.display_name : "Личный чат";
+}
+
+function chatUserIdsForKey(key) {
+  const parsed = parseChatKey(key);
+  if (!parsed) return [];
+  if (parsed.type === "group") return groupMemberIds(parsed.groupId);
+  return [...new Set([parsed.a, parsed.b])];
+}
+
+function emitChatRefresh(key, userIds) {
+  (userIds || chatUserIdsForKey(key)).forEach(uid =>
+    emitToUser(uid, "chat_refresh", { chatKey: key })
+  );
+}
+
+function removeMediaIfUnused(url, exceptMessageId) {
+  if (!url) return;
+  const used = db
+    .prepare("SELECT 1 FROM messages WHERE media_url = ? AND id <> ? LIMIT 1")
+    .get(url, exceptMessageId || 0);
+  if (used) return;
+  const queued = db.prepare("SELECT 1 FROM scheduled_messages WHERE media_url = ? LIMIT 1").get(url);
+  if (queued) return;
+  removeUploadByUrl(url);
+}
+
+/* ---------------- ОТЛОЖЕННЫЕ СООБЩЕНИЯ / АВТОУДАЛЕНИЕ ---------------- */
+
+function deliverScheduledMessage(item) {
+  const fromId = parseInt(item.from_user, 10);
+  const gid = item.group_id ? parseInt(item.group_id, 10) : null;
+  const toId = item.to_user ? parseInt(item.to_user, 10) : null;
+  if (!gid && !toId) return "permanent";
+  if (gid) {
+    if (!isGroupMember(gid, fromId)) return "permanent";
+  } else {
+    const target = db.prepare("SELECT id FROM users WHERE id = ?").get(toId);
+    if (!target) return "permanent";
+  }
+
+  const now = Date.now();
+  const type = item.type || "text";
+  const meta = normalizeMediaMeta(item.media_meta);
+  const text = String(item.text || "").slice(0, 2000);
+  const mediaUrl = item.media_url || null;
+  const mediaName = item.media_name || null;
+  const replyToId = item.reply_to || null;
+  const deleteAt = chatDeleteAt(gid ? "g:" + gid : chatKeyForPrivate(fromId, toId), now);
+
+  let info;
+  if (gid) {
+    info = db
+      .prepare(
+        "INSERT INTO messages (from_user, to_user, text, type, media_url, media_name, created_at, read, reply_to, group_id, media_meta, delete_at) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)"
+      )
+      .run(fromId, fromId, text, type, mediaUrl, mediaName, now, replyToId, gid, meta ? JSON.stringify(meta) : null, deleteAt);
+  } else {
+    info = db
+      .prepare(
+        "INSERT INTO messages (from_user, to_user, text, type, media_url, media_name, created_at, read, reply_to, media_meta, delete_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+      )
+      .run(fromId, toId, text, type, mediaUrl, mediaName, now, toId === fromId ? 1 : 0, replyToId, meta ? JSON.stringify(meta) : null, deleteAt);
+  }
+
+  const fresh = db.prepare("SELECT * FROM messages WHERE id = ?").get(info.lastInsertRowid);
+  if (!fresh) return "permanent";
+  const chatKey = messageChatKey(fresh);
+  if (gid) {
+    emitToGroup(gid, "new_message", messageToPublic(fresh, fromId));
+  } else {
+    chatParticipantIds(fresh).forEach(uid =>
+      emitToUser(uid, "new_message", messageToPublic(fresh, uid))
+    );
+  }
+  emitToUser(fromId, "scheduled_changed", { chatKey, deliveredId: fresh.id });
+  return "delivered";
+}
+
+function expireDueMessages(now) {
+  const rows = db
+    .prepare(
+      "SELECT * FROM messages WHERE delete_at IS NOT NULL AND delete_at <= ? ORDER BY delete_at LIMIT 200"
+    )
+    .all(now);
+  if (!rows.length) return;
+
+  const byChat = new Map();
+  const files = new Set();
+  rows.forEach(row => {
+    const key = messageChatKey(row);
+    if (!byChat.has(key)) byChat.set(key, []);
+    byChat.get(key).push(row.id);
+    if (row.media_url) files.add(row.media_url);
+  });
+
+  db.transaction(() => {
+    rows.forEach(row => {
+      db.prepare("DELETE FROM message_reactions WHERE message_id = ?").run(row.id);
+      db.prepare("DELETE FROM poll_votes WHERE message_id = ?").run(row.id);
+      db.prepare("DELETE FROM polls WHERE message_id = ?").run(row.id);
+      db.prepare("DELETE FROM pinned_messages WHERE message_id = ?").run(row.id);
+      db.prepare("DELETE FROM group_message_deletes WHERE message_id = ?").run(row.id);
+      db.prepare("DELETE FROM messages WHERE id = ?").run(row.id);
+    });
+  })();
+
+  files.forEach(url => removeMediaIfUnused(url));
+
+  byChat.forEach((ids, key) => {
+    chatUserIdsForKey(key).forEach(uid =>
+      emitToUser(uid, "messages_expired", { chatKey: key, ids })
+    );
+  });
+}
+
+function runMaintenance() {
+  try {
+    const now = Date.now();
+    expireDueMessages(now);
+
+    const due = db
+      .prepare("SELECT * FROM scheduled_messages WHERE send_at <= ? ORDER BY send_at LIMIT 50")
+      .all(now);
+    due.forEach(item => {
+      let status = "retry";
+      try {
+        status = deliverScheduledMessage(item);
+      } catch (err) {
+        console.error("scheduled delivery error:", err);
+      }
+      if (status === "delivered" || status === "permanent") {
+        db.prepare("DELETE FROM scheduled_messages WHERE id = ?").run(item.id);
+        emitToUser(item.from_user, "scheduled_changed", {});
+      } else {
+        db.prepare("UPDATE scheduled_messages SET send_at = ? WHERE id = ?").run(now + 60000, item.id);
+      }
+    });
+  } catch (err) {
+    console.error("maintenance error:", err);
+  }
+}
+
+function startMaintenance() {
+  runMaintenance();
+  const timer = setInterval(runMaintenance, 2000);
+  if (timer.unref) timer.unref();
 }
 
 /* ---------------- EMAIL (восстановление пароля) ---------------- */
@@ -1943,6 +2269,7 @@ function messageToPublic(r, myId) {
     mediaMeta: deleted ? null : parseMediaMeta(r.media_meta),
     createdAt: r.created_at,
     read: !!r.read,
+    deleteAt: r.delete_at || null,
     deleted,
     deletedForMe: !!deletedForMe,
     edited: !!r.edited,
@@ -2442,6 +2769,7 @@ app.delete("/api/messages/:id", authMiddleware, (req, res) => {
         return res.status(403).json({ error: "Удалить у всех может только автор или владелец группы" });
       }
       const wasPinned = !!db.prepare("SELECT 1 FROM pinned_messages WHERE message_id = ?").get(msgId);
+      saveMessageToTrash(msg, req.user.id, "everyone");
       db.transaction(() => {
         db.prepare("UPDATE messages SET deleted_for_everyone = 1 WHERE id = ?").run(msgId);
         db.prepare("DELETE FROM message_reactions WHERE message_id = ?").run(msgId);
@@ -2461,6 +2789,7 @@ app.delete("/api/messages/:id", authMiddleware, (req, res) => {
         );
       }
     } else {
+      saveMessageToTrash(msg, req.user.id, "me");
       db.prepare("INSERT OR IGNORE INTO group_message_deletes (message_id, user_id) VALUES (?, ?)").run(
         msgId,
         req.user.id
@@ -2481,6 +2810,7 @@ app.delete("/api/messages/:id", authMiddleware, (req, res) => {
   if (mode === "everyone") {
     if (!isSender) return res.status(403).json({ error: "Удалить у всех может только отправитель" });
     const wasPinned = !!db.prepare("SELECT 1 FROM pinned_messages WHERE message_id = ?").get(msgId);
+    saveMessageToTrash(msg, req.user.id, "everyone");
     db.transaction(() => {
       db.prepare("UPDATE messages SET deleted_for_everyone = 1 WHERE id = ?").run(msgId);
       db.prepare("DELETE FROM message_reactions WHERE message_id = ?").run(msgId);
@@ -2500,6 +2830,7 @@ app.delete("/api/messages/:id", authMiddleware, (req, res) => {
       );
     }
   } else {
+    saveMessageToTrash(msg, req.user.id, "me");
     if (isSender) db.prepare("UPDATE messages SET deleted_for_sender = 1 WHERE id = ?").run(msgId);
     if (isReceiver) db.prepare("UPDATE messages SET deleted_for_receiver = 1 WHERE id = ?").run(msgId);
   }
@@ -2514,6 +2845,190 @@ app.delete("/api/messages/:id", authMiddleware, (req, res) => {
     );
   });
 
+  res.json({ ok: true });
+});
+
+/* ---------------- ROUTES: ЛИЧНАЯ КОРЗИНА ---------------- */
+
+app.get("/api/trash", authMiddleware, (req, res) => {
+  const limit = Math.max(1, Math.min(parseInt(req.query.limit, 10) || 100, 200));
+  const rows = db
+    .prepare("SELECT * FROM message_trash WHERE user_id = ? ORDER BY created_at DESC LIMIT ?")
+    .all(req.user.id, limit);
+  res.json(rows.map(trashRowToPublic));
+});
+
+app.post("/api/trash/:id/restore", authMiddleware, (req, res) => {
+  const id = parseInt(req.params.id, 10);
+  const row = db
+    .prepare("SELECT * FROM message_trash WHERE id = ? AND user_id = ?")
+    .get(id, req.user.id);
+  if (!row) return res.status(404).json({ error: "Запись в корзине не найдена" });
+
+  const result = restoreTrashRow(row, req.user.id);
+  if (result.error) {
+    const text =
+      {
+        400: "Не удалось определить чат",
+        403: "Нет доступа к этому сообщению",
+        410: "Сообщение уже удалено безвозвратно",
+      }[result.error] || "Не удалось восстановить сообщение";
+    return res.status(result.error).json({ error: text });
+  }
+
+  db.prepare("DELETE FROM message_trash WHERE id = ? AND user_id = ?").run(id, req.user.id);
+  emitToUser(req.user.id, "trash_changed", {});
+  res.json({ ok: true, chatKey: result.chatKey, message: result.message });
+});
+
+app.delete("/api/trash/:id", authMiddleware, (req, res) => {
+  const id = parseInt(req.params.id, 10);
+  const info = db
+    .prepare("DELETE FROM message_trash WHERE id = ? AND user_id = ?")
+    .run(id, req.user.id);
+  if (!info.changes) return res.status(404).json({ error: "Запись в корзине не найдена" });
+  emitToUser(req.user.id, "trash_changed", {});
+  res.json({ ok: true });
+});
+
+app.delete("/api/trash", authMiddleware, (req, res) => {
+  db.prepare("DELETE FROM message_trash WHERE user_id = ?").run(req.user.id);
+  emitToUser(req.user.id, "trash_changed", {});
+  res.json({ ok: true });
+});
+
+/* ---------------- ROUTES: НАСТРОЙКИ ЧАТА ---------------- */
+
+app.get("/api/chats/:chatKey/settings", authMiddleware, (req, res) => {
+  const key = req.params.chatKey;
+  if (!canAccessChatKey(key, req.user.id)) return res.status(403).json({ error: "Нет доступа к чату" });
+  res.json({ autoDeleteSeconds: chatAutoDeleteSeconds(key) });
+});
+
+app.patch("/api/chats/:chatKey/settings", authMiddleware, (req, res) => {
+  const key = req.params.chatKey;
+  if (!canAccessChatKey(key, req.user.id)) return res.status(403).json({ error: "Нет доступа к чату" });
+  const ttl = parseInt(req.body.autoDeleteSeconds, 10) || 0;
+  if (!AUTO_DELETE_ALLOWED.has(ttl)) {
+    return res.status(400).json({ error: "Недопустимый интервал автоудаления" });
+  }
+
+  db.prepare(
+    `INSERT INTO chat_settings (chat_key, auto_delete_seconds, updated_by, updated_at)
+     VALUES (?, ?, ?, ?)
+     ON CONFLICT(chat_key) DO UPDATE SET
+       auto_delete_seconds = excluded.auto_delete_seconds,
+       updated_by = excluded.updated_by,
+       updated_at = excluded.updated_at`
+  ).run(key, ttl, req.user.id, Date.now());
+
+  chatUserIdsForKey(key).forEach(uid =>
+    emitToUser(uid, "chat_settings_changed", { chatKey: key, autoDeleteSeconds: ttl })
+  );
+  emitChatRefresh(key);
+  res.json({ autoDeleteSeconds: ttl });
+});
+
+/* ---------------- ROUTES: ОТЛОЖЕННЫЕ СООБЩЕНИЯ ---------------- */
+
+app.get("/api/scheduled", authMiddleware, (req, res) => {
+  const rows = db
+    .prepare("SELECT * FROM scheduled_messages WHERE from_user = ? ORDER BY send_at")
+    .all(req.user.id);
+  res.json(
+    rows.map(r => ({
+      id: r.id,
+      chatKey: r.group_id ? "g:" + r.group_id : chatKeyForPrivate(r.from_user, r.to_user),
+      text: r.text,
+      type: r.type,
+      mediaUrl: r.media_url,
+      mediaName: r.media_name,
+      mediaMeta: parseMediaMeta(r.media_meta),
+      replyTo: r.reply_to,
+      sendAt: r.send_at,
+      createdAt: r.created_at,
+    }))
+  );
+});
+
+app.post("/api/scheduled", authMiddleware, (req, res) => {
+  const { chatKey, text, type, mediaUrl, mediaName, mediaMeta, replyTo, sendAt } = req.body || {};
+  const parsed = parseChatKey(chatKey);
+  if (!parsed) return res.status(400).json({ error: "Неверный чат" });
+  if (!canAccessChatKey(chatKey, req.user.id)) return res.status(403).json({ error: "Нет доступа к чату" });
+
+  const when = parseInt(sendAt, 10);
+  const now = Date.now();
+  if (!Number.isFinite(when) || when < now + 5000 || when > now + 30 * 86400000) {
+    return res.status(400).json({ error: "Выберите время от 5 секунд до 30 дней" });
+  }
+
+  const msgType = type && type !== "text" ? type : "text";
+  const meta = normalizeMediaMeta(mediaMeta);
+  const isFolder = msgType === "folder" && !!(meta && meta.files && meta.files.length);
+  const cleanText = String(text || "").trim().slice(0, 2000);
+  if (msgType === "text" && !cleanText) {
+    return res.status(400).json({ error: "Нельзя запланировать пустое сообщение" });
+  }
+  if (msgType !== "text" && !mediaUrl && !isFolder) {
+    return res.status(400).json({ error: "Не прикреплён файл" });
+  }
+
+  let gid = null;
+  let toId = null;
+  if (parsed.type === "group") {
+    gid = parsed.groupId;
+  } else {
+    toId = parsed.a === req.user.id ? parsed.b : parsed.a;
+    const target = db.prepare("SELECT id, is_bot FROM users WHERE id = ?").get(toId);
+    if (!target) return res.status(404).json({ error: "Получатель не найден" });
+    if (target.is_bot) return res.status(400).json({ error: "Ботам нельзя планировать сообщения" });
+  }
+
+  let replyToId = null;
+  if (replyTo) {
+    const target = db.prepare("SELECT * FROM messages WHERE id = ?").get(parseInt(replyTo, 10));
+    const sameChat =
+      target &&
+      (gid
+        ? target.group_id === gid
+        : !target.group_id &&
+          ((target.from_user === req.user.id && target.to_user === toId) ||
+            (target.from_user === toId && target.to_user === req.user.id)));
+    if (sameChat) replyToId = target.id;
+  }
+
+  const info = db
+    .prepare(
+      `INSERT INTO scheduled_messages
+       (from_user, to_user, group_id, text, type, media_url, media_name, media_meta, reply_to, send_at, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    )
+    .run(
+      req.user.id,
+      toId,
+      gid,
+      cleanText,
+      msgType,
+      mediaUrl || null,
+      mediaName || (isFolder ? "Папка" : null),
+      meta ? JSON.stringify(meta) : null,
+      replyToId,
+      when,
+      now
+    );
+
+  emitToUser(req.user.id, "scheduled_changed", {});
+  res.json({ id: info.lastInsertRowid, sendAt: when });
+});
+
+app.delete("/api/scheduled/:id", authMiddleware, (req, res) => {
+  const id = parseInt(req.params.id, 10);
+  const info = db
+    .prepare("DELETE FROM scheduled_messages WHERE id = ? AND from_user = ?")
+    .run(id, req.user.id);
+  if (!info.changes) return res.status(404).json({ error: "Запланированное сообщение не найдено" });
+  emitToUser(req.user.id, "scheduled_changed", {});
   res.json({ ok: true });
 });
 
@@ -2999,12 +3514,13 @@ io.on("connection", socket => {
 
       const cleanText = (text || "").trim().slice(0, 2000);
       const now = Date.now();
+      const deleteAt = chatDeleteAt("g:" + gid, now);
 
       const info = db
         .prepare(
-          "INSERT INTO messages (from_user, to_user, text, type, media_url, media_name, created_at, read, reply_to, group_id, media_meta) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)"
+          "INSERT INTO messages (from_user, to_user, text, type, media_url, media_name, created_at, read, reply_to, group_id, media_meta, delete_at) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)"
         )
-        .run(uid, uid, cleanText, msgType, mediaUrl || null, mediaName || (isFolder ? "Папка" : null), now, replyToId, gid, meta ? JSON.stringify(meta) : null);
+        .run(uid, uid, cleanText, msgType, mediaUrl || null, mediaName || (isFolder ? "Папка" : null), now, replyToId, gid, meta ? JSON.stringify(meta) : null, deleteAt);
 
       const author = db
         .prepare("SELECT display_name, color, avatar_url FROM users WHERE id = ?")
@@ -3024,6 +3540,7 @@ io.on("connection", socket => {
         mediaMeta: meta,
         createdAt: now,
         read: false,
+        deleteAt: deleteAt || null,
         deleted: false,
         edited: false,
         replyTo: replyToId ? buildReplyPreview(db.prepare("SELECT * FROM messages WHERE id = ?").get(replyToId)) : null,
@@ -3064,10 +3581,11 @@ io.on("connection", socket => {
 
     const cleanText = (text || "").trim().slice(0, 2000);
     const now = Date.now();
+    const deleteAt = chatDeleteAt(chatKeyForPrivate(uid, toId), now);
 
     const info = db
       .prepare(
-        "INSERT INTO messages (from_user, to_user, text, type, media_url, media_name, created_at, read, reply_to, media_meta) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+        "INSERT INTO messages (from_user, to_user, text, type, media_url, media_name, created_at, read, reply_to, media_meta, delete_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
       )
       .run(
         uid,
@@ -3079,7 +3597,8 @@ io.on("connection", socket => {
         now,
         toId === uid ? 1 : 0,
         replyToId,
-        meta ? JSON.stringify(meta) : null
+        meta ? JSON.stringify(meta) : null,
+        deleteAt
       );
 
     const author = db
@@ -3100,6 +3619,7 @@ io.on("connection", socket => {
       mediaMeta: meta,
       createdAt: now,
       read: toId === uid,
+      deleteAt: deleteAt || null,
       deleted: false,
       edited: false,
       replyTo: replyToId ? buildReplyPreview(db.prepare("SELECT * FROM messages WHERE id = ?").get(replyToId)) : null,
@@ -3346,6 +3866,7 @@ function getLocalIPs() {
 }
 
 server.listen(PORT, "0.0.0.0", () => {
+  startMaintenance();
   const { wifiLike, other } = getLocalIPs();
   console.log("\n========================================");
   console.log("  Мессенджер запущен!");

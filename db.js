@@ -155,6 +155,45 @@ CREATE TABLE IF NOT EXISTS bot_callback_queries (
   user_id INTEGER NOT NULL,
   created_at INTEGER NOT NULL
 );
+
+/* ---------------- Автоудаление, личная корзина, отложенные сообщения ---------------- */
+CREATE TABLE IF NOT EXISTS chat_settings (
+  chat_key TEXT PRIMARY KEY,
+  auto_delete_seconds INTEGER NOT NULL DEFAULT 0,
+  updated_by INTEGER,
+  updated_at INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS message_trash (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id INTEGER NOT NULL,
+  message_id INTEGER NOT NULL,
+  chat_key TEXT NOT NULL,
+  scope TEXT NOT NULL DEFAULT 'me',
+  snapshot TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  UNIQUE(user_id, message_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_message_trash_user ON message_trash(user_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS scheduled_messages (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  from_user INTEGER NOT NULL,
+  to_user INTEGER,
+  group_id INTEGER,
+  text TEXT NOT NULL DEFAULT '',
+  type TEXT NOT NULL DEFAULT 'text',
+  media_url TEXT,
+  media_name TEXT,
+  media_meta TEXT,
+  reply_to INTEGER,
+  send_at INTEGER NOT NULL,
+  created_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_scheduled_due ON scheduled_messages(send_at);
+CREATE INDEX IF NOT EXISTS idx_scheduled_sender ON scheduled_messages(from_user);
 `);
 
 /* ---------------- Лёгкие миграции для уже существующих баз ---------------- */
@@ -201,10 +240,12 @@ addColumnIfMissing("messages", "markup", "TEXT");
 addColumnIfMissing("messages", "media_meta", "TEXT");
 addColumnIfMissing("messages", "forwarded_from", "INTEGER");
 addColumnIfMissing("messages", "forwarded_name", "TEXT");
+addColumnIfMissing("messages", "delete_at", "INTEGER");
 
 addColumnIfMissing("sessions", "impersonated_by", "INTEGER");
 
 db.exec("CREATE INDEX IF NOT EXISTS idx_messages_group ON messages(group_id, created_at)");
+db.exec("CREATE INDEX IF NOT EXISTS idx_messages_delete_at ON messages(delete_at)");
 db.exec("CREATE INDEX IF NOT EXISTS idx_users_bot_owner ON users(bot_owner_id)");
 db.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_users_bot_token ON users(bot_token)");
 
