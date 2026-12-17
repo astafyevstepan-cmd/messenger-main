@@ -190,6 +190,15 @@ CREATE TABLE IF NOT EXISTS chat_settings (
   updated_at INTEGER NOT NULL DEFAULT 0
 );
 
+/* Персональный фон чата: у каждого пользователя свой для каждого чата */
+CREATE TABLE IF NOT EXISTS chat_backgrounds (
+  user_id INTEGER NOT NULL,
+  chat_key TEXT NOT NULL,
+  url TEXT NOT NULL,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (user_id, chat_key)
+);
+
 CREATE TABLE IF NOT EXISTS message_trash (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   user_id INTEGER NOT NULL,

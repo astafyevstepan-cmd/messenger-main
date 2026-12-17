@@ -130,6 +130,104 @@ function initAppearanceControls(){
 applyAppearance(false);
 initAppearanceControls();
 
+/* ===================== ФОНЫ ЧАТОВ ===================== */
+const chatBackgrounds = {};
+const chatBackgroundLoaded = new Set();
+
+function serverKeyForClientKey(key){
+  if(!key) return null;
+  if(String(key).startsWith("g:")) return key;
+  const id = parseInt(String(key).slice(2), 10);
+  if(!currentUser || !id) return null;
+  return "u:" + Math.min(currentUser.id, id) + ":" + Math.max(currentUser.id, id);
+}
+
+function applyChatBackground(url){
+  const el = document.getElementById("messages");
+  if(!el) return;
+  if(url){
+    const safe = String(url).replace(/["\\\n\r]/g, ch => "\\" + ch);
+    el.classList.add("has-custom-bg");
+    el.style.setProperty("--chat-bg-image", `url("${safe}")`);
+  }else{
+    el.classList.remove("has-custom-bg");
+    el.style.removeProperty("--chat-bg-image");
+  }
+}
+
+async function loadChatBackground(key, force=false){
+  if(!key) return;
+  if(!force && chatBackgroundLoaded.has(key)){
+    if(activeChatKey === key) applyChatBackground(chatBackgrounds[key] || null);
+    return;
+  }
+  const apiKey = serverKeyForClientKey(key);
+  if(!apiKey) return;
+  try{
+    const settings = await apiFetch(`/api/chats/${encodeURIComponent(apiKey)}/settings`);
+    chatBackgrounds[key] = settings.backgroundUrl || null;
+    chatBackgroundLoaded.add(key);
+    if(activeChatKey === key){
+      applyChatBackground(chatBackgrounds[key]);
+      if(typeof settings.autoDeleteSeconds === "number") currentAutoDeleteSeconds = settings.autoDeleteSeconds;
+    }
+    updateChatBackgroundControls(key);
+  }catch(e){}
+}
+
+function updateChatBackgroundControls(key){
+  if(!chatOptionsModal || chatOptionsModal.classList.contains("hidden") || activeChatKey !== key) return;
+  const bg = chatBackgrounds[key] || null;
+  const preview = document.getElementById("chatBgPreview");
+  const title = document.getElementById("chatBgTitle");
+  const reset = document.getElementById("chatBgResetBtn");
+  if(preview){
+    const safe = bg ? String(bg).replace(/["\\\n\r]/g, ch => "\\" + ch) : "";
+    preview.classList.toggle("empty", !bg);
+    preview.style.backgroundImage = bg ? `url("${safe}")` : "";
+    preview.innerHTML = bg ? "" : icon("image");
+  }
+  if(title) title.textContent = bg ? "Свой фон" : "Стандартный фон";
+  if(reset) reset.classList.toggle("hidden", !bg);
+}
+
+async function uploadChatBackground(file, key){
+  if(!file) return;
+  const okType = /^image\/(jpeg|png|gif|webp)$/i.test(file.type) || /\.(jpe?g|png|gif|webp)$/i.test(file.name || "");
+  if(!okType){ showToast("Выберите изображение (jpg, png, gif или webp)"); return; }
+  if(file.size > 10 * 1024 * 1024){ showToast("Фон больше 10 МБ"); return; }
+  const apiKey = serverKeyForClientKey(key);
+  if(!apiKey) return;
+  const formData = new FormData();
+  formData.append("background", file);
+  try{
+    showToast("Загружаем фон...");
+    const result = await apiUpload(`/api/chats/${encodeURIComponent(apiKey)}/background`, formData);
+    chatBackgrounds[key] = result.backgroundUrl || null;
+    chatBackgroundLoaded.add(key);
+    if(activeChatKey === key) applyChatBackground(chatBackgrounds[key]);
+    updateChatBackgroundControls(key);
+    showToast("Фон чата обновлён");
+  }catch(err){
+    showToast(err.message);
+  }
+}
+
+async function resetChatBackground(key){
+  const apiKey = serverKeyForClientKey(key);
+  if(!apiKey) return;
+  try{
+    await apiFetch(`/api/chats/${encodeURIComponent(apiKey)}/background`, { method: "DELETE" });
+    chatBackgrounds[key] = null;
+    chatBackgroundLoaded.add(key);
+    if(activeChatKey === key) applyChatBackground(null);
+    updateChatBackgroundControls(key);
+    showToast("Фон чата сброшен");
+  }catch(err){
+    showToast(err.message);
+  }
+}
+
 let currentUser = null;
 let socket = null;
 let activeChatKey = null;   // "u:<id>" — личный чат, "g:<id>" — группа
@@ -486,6 +584,8 @@ const ICONS = {
   restore: `<path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/>`,
   palette: `<circle cx="12" cy="12" r="9"/><circle cx="8" cy="9" r="1.2" fill="currentColor" stroke="none"/><circle cx="12" cy="7" r="1.2" fill="currentColor" stroke="none"/><circle cx="16" cy="9" r="1.2" fill="currentColor" stroke="none"/><path d="M12 21a3 3 0 0 1 0-6h1a2 2 0 0 0 0-4"/>`,
   at: `<circle cx="12" cy="12" r="4"/><path d="M16 8v5a3 3 0 0 0 6 0v-1a10 10 0 1 0-3.9 7.9"/>`,
+  image: `<rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="M21 15l-5-5L5 21"/>`,
+  upload: `<path d="M12 16V4M7 9l5-5 5 5"/><path d="M4 16v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3"/>`,
 };
 
 function icon(name, cls){
@@ -1001,6 +1101,15 @@ function connectSocket(){
     if(activeChatKey === clientKeyFromServerKey(key)) currentAutoDeleteSeconds = autoDeleteSeconds || 0;
   });
 
+  socket.on("chat_background_changed", ({ chatKey: key, backgroundUrl }) => {
+    const clientKey = clientKeyFromServerKey(key);
+    if(!clientKey) return;
+    chatBackgrounds[clientKey] = backgroundUrl || null;
+    chatBackgroundLoaded.add(clientKey);
+    if(activeChatKey === clientKey) applyChatBackground(chatBackgrounds[clientKey]);
+    updateChatBackgroundControls(clientKey);
+  });
+
   socket.on("message_updated", msg => {
     if(!msg || !msg.id) return;
     for(const key in messagesCache){
@@ -1450,6 +1559,7 @@ async function openChat(conv){
   setAvatarBg(document.getElementById("headerAvatar"), conv);
   if(isBot) updateBotHeader();
   pinnedMessage = null;
+  loadChatBackground(activeChatKey);
 
   const input = document.getElementById("msgInput");
   input.value = drafts[activeChatKey] || "";
@@ -2460,6 +2570,7 @@ async function openChatOptions(){
   const pinned = isChatPinned(key);
   const notify = chatNotifyMode(key);
   const archived = isChatArchived(key);
+  const backgroundUrl = chatBackgrounds[key] || null;
   const notifyIcon = notify === "none" ? "bellOff" : notify === "mentions" ? "at" : "bell";
   const intervals = [[0,"Выключено"],[60,"1 минута"],[3600,"1 час"],[86400,"1 день"],[604800,"7 дней"],[2592000,"30 дней"]];
   chatOptionsBody.innerHTML = `
@@ -2481,6 +2592,21 @@ async function openChatOptions(){
     <button type="button" class="chat-option-row" id="optSearch">
       <span>${icon("search")}<span>Поиск в чате</span></span>
     </button>
+    <div class="chat-option-section">
+      <div class="chat-option-section-title">Фон чата</div>
+      <div class="chat-bg-control">
+        <div class="chat-bg-preview${backgroundUrl ? "" : " empty"}" id="chatBgPreview"${backgroundUrl ? ` style="background-image:url('${backgroundUrl}')"` : ""}>${backgroundUrl ? "" : icon("image")}</div>
+        <div class="chat-bg-copy">
+          <div class="chat-bg-title" id="chatBgTitle">${backgroundUrl ? "Свой фон" : "Стандартный фон"}</div>
+          <div class="chat-bg-sub">Виден только вам</div>
+        </div>
+      </div>
+      <div class="chat-bg-actions">
+        <button type="button" class="chat-bg-btn" id="chatBgUploadBtn">${icon("upload")}<span>Загрузить фон</span></button>
+        <button type="button" class="chat-bg-btn danger${backgroundUrl ? "" : " hidden"}" id="chatBgResetBtn">${icon("trash")}<span>Сбросить</span></button>
+      </div>
+      <input type="file" id="chatBgInput" accept="image/jpeg,image/png,image/webp,image/gif" hidden>
+    </div>
     <div class="chat-option-section" id="scheduledSection">
       <div class="chat-option-section-title">Отложенные сообщения</div>
       <div class="sessions-empty">Загрузка...</div>
@@ -2504,6 +2630,18 @@ async function openChatOptions(){
     chatOptionsModal.classList.add("hidden");
     openChatSearch();
   };
+  const bgInput = document.getElementById("chatBgInput");
+  const bgUploadBtn = document.getElementById("chatBgUploadBtn");
+  if(bgUploadBtn && bgInput){
+    bgUploadBtn.onclick = () => bgInput.click();
+    bgInput.onchange = () => {
+      const file = bgInput.files && bgInput.files[0];
+      bgInput.value = "";
+      uploadChatBackground(file, key);
+    };
+  }
+  const bgResetBtn = document.getElementById("chatBgResetBtn");
+  if(bgResetBtn) bgResetBtn.onclick = () => resetChatBackground(key);
   const select = document.getElementById("optAutoDelete");
   if(select){
     select.value = String(currentAutoDeleteSeconds || 0);
@@ -2527,6 +2665,10 @@ async function openChatOptions(){
     if(activeChatKey !== key || chatOptionsModal.classList.contains("hidden")) return;
     currentAutoDeleteSeconds = settings.autoDeleteSeconds || 0;
     if(select) select.value = String(currentAutoDeleteSeconds);
+    chatBackgrounds[key] = settings.backgroundUrl || null;
+    chatBackgroundLoaded.add(key);
+    if(activeChatKey === key) applyChatBackground(chatBackgrounds[key]);
+    updateChatBackgroundControls(key);
     renderScheduledSection((rows || []).filter(s => s.chatKey === apiKey));
   }catch(e){}
 }

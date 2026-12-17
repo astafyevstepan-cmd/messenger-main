@@ -86,7 +86,8 @@ const UPLOAD_DIR = process.env.DATA_DIR
   : path.join(__dirname, "public", "uploads");
 const AVATAR_DIR = path.join(UPLOAD_DIR, "avatars");
 const MEDIA_DIR = path.join(UPLOAD_DIR, "media");
-[UPLOAD_DIR, AVATAR_DIR, MEDIA_DIR].forEach(d => {
+const BACKGROUND_DIR = path.join(UPLOAD_DIR, "backgrounds");
+[UPLOAD_DIR, AVATAR_DIR, MEDIA_DIR, BACKGROUND_DIR].forEach(d => {
   if (!fs.existsSync(d)) fs.mkdirSync(d, { recursive: true });
 });
 
@@ -125,6 +126,12 @@ function deleteUserAccount(userId) {
     .prepare("SELECT avatar_url FROM groups WHERE created_by = ? AND avatar_url IS NOT NULL")
     .all(userId)
     .map(r => r.avatar_url);
+  const backgroundUrls = db
+    .prepare(
+      "SELECT url FROM chat_backgrounds WHERE user_id = ? OR chat_key IN (SELECT 'g:' || id FROM groups WHERE created_by = ?)"
+    )
+    .all(userId, userId)
+    .map(r => r.url);
 
   const tx = db.transaction(() => {
     // Настройки чатов, где состоял пользователь (пока сообщения и группы ещё существуют)
@@ -167,6 +174,7 @@ function deleteUserAccount(userId) {
       });
       db.prepare("DELETE FROM messages WHERE group_id = ?").run(g.id);
       db.prepare("DELETE FROM pinned_messages WHERE chat_key = ?").run("g:" + g.id);
+      db.prepare("DELETE FROM chat_backgrounds WHERE chat_key = ?").run("g:" + g.id);
       db.prepare("DELETE FROM group_members WHERE group_id = ?").run(g.id);
       db.prepare("DELETE FROM groups WHERE id = ?").run(g.id);
     }
@@ -211,6 +219,10 @@ function deleteUserAccount(userId) {
     db.prepare("DELETE FROM bot_callback_queries WHERE user_id = ?").run(userId);
     db.prepare("DELETE FROM message_trash WHERE user_id = ?").run(userId);
     db.prepare("DELETE FROM scheduled_messages WHERE from_user = ?").run(userId);
+    db.prepare("DELETE FROM chat_backgrounds WHERE user_id = ?").run(userId);
+    db.prepare(
+      "DELETE FROM chat_backgrounds WHERE chat_key IN (SELECT 'g:' || id FROM groups WHERE created_by = ?)"
+    ).run(userId);
     db.prepare("DELETE FROM vobla_memory WHERE user_id = ?").run(userId);
     db.prepare("DELETE FROM vobla_profile WHERE user_id = ?").run(userId);
     db.prepare("DELETE FROM users WHERE id = ?").run(userId);
@@ -222,6 +234,7 @@ function deleteUserAccount(userId) {
   removeUploadByUrl(user.avatar_url);
   for (const url of new Set(mediaUrls)) removeUploadByUrl(url);
   for (const url of new Set(ownedGroupAvatars)) removeUploadByUrl(url);
+  for (const url of new Set(backgroundUrls)) removeUploadByUrl(url);
   return true;
 }
 
@@ -275,6 +288,23 @@ const groupAvatarStorage = multer.diskStorage({
 const groupAvatarUpload = multer({
   storage: groupAvatarStorage,
   limits: { fileSize: 5 * 1024 * 1024 }, // 5 МБ
+  fileFilter: (req, file, cb) => {
+    const allowed = /\.(jpe?g|png|gif|webp)$/i;
+    const ok = allowed.test(file.originalname) && /^image\//.test(file.mimetype);
+    cb(ok ? null : new Error("Разрешены только изображения (jpg, png, gif, webp)"), ok);
+  },
+});
+
+const backgroundStorage = multer.diskStorage({
+  destination: (req, file, cb) => cb(null, BACKGROUND_DIR),
+  filename: (req, file, cb) => {
+    const ext = path.extname(file.originalname).toLowerCase();
+    cb(null, `bg_${req.user.id}_${Date.now()}_${crypto.randomBytes(4).toString("hex")}${ext}`);
+  },
+});
+const backgroundUpload = multer({
+  storage: backgroundStorage,
+  limits: { fileSize: 10 * 1024 * 1024 }, // 10 МБ
   fileFilter: (req, file, cb) => {
     const allowed = /\.(jpe?g|png|gif|webp)$/i;
     const ok = allowed.test(file.originalname) && /^image\//.test(file.mimetype);
@@ -421,6 +451,13 @@ function canAccessChatKey(key, userId) {
 function chatAutoDeleteSeconds(key) {
   const row = db.prepare("SELECT auto_delete_seconds FROM chat_settings WHERE chat_key = ?").get(key);
   return row ? Math.max(0, parseInt(row.auto_delete_seconds, 10) || 0) : 0;
+}
+
+function chatBackgroundUrl(key, userId) {
+  const row = db
+    .prepare("SELECT url FROM chat_backgrounds WHERE user_id = ? AND chat_key = ?")
+    .get(userId, key);
+  return row ? row.url : null;
 }
 
 function chatDeleteAt(key, now = Date.now()) {
@@ -3084,6 +3121,11 @@ app.delete("/api/groups/:id", authMiddleware, (req, res) => {
     (onlineUsers.get(uid) || []).forEach(sid => io.to(sid).emit("group_deleted", { groupId }));
   });
 
+  const groupBackgroundUrls = db
+    .prepare("SELECT url FROM chat_backgrounds WHERE chat_key = ?")
+    .all("g:" + groupId)
+    .map(r => r.url);
+
   db.transaction(() => {
     db.prepare(
       "DELETE FROM group_message_deletes WHERE message_id IN (SELECT id FROM messages WHERE group_id = ?)"
@@ -3091,7 +3133,9 @@ app.delete("/api/groups/:id", authMiddleware, (req, res) => {
     db.prepare("DELETE FROM messages WHERE group_id = ?").run(groupId);
     db.prepare("DELETE FROM group_members WHERE group_id = ?").run(groupId);
     db.prepare("DELETE FROM groups WHERE id = ?").run(groupId);
+    db.prepare("DELETE FROM chat_backgrounds WHERE chat_key = ?").run("g:" + groupId);
   })();
+  groupBackgroundUrls.forEach(removeUploadByUrl);
 
   res.json({ ok: true });
 });
@@ -3279,7 +3323,50 @@ app.delete("/api/trash", authMiddleware, (req, res) => {
 app.get("/api/chats/:chatKey/settings", authMiddleware, (req, res) => {
   const key = req.params.chatKey;
   if (!canAccessChatKey(key, req.user.id)) return res.status(403).json({ error: "Нет доступа к чату" });
-  res.json({ autoDeleteSeconds: chatAutoDeleteSeconds(key) });
+  res.json({
+    autoDeleteSeconds: chatAutoDeleteSeconds(key),
+    backgroundUrl: chatBackgroundUrl(key, req.user.id),
+  });
+});
+
+app.post("/api/chats/:chatKey/background", authMiddleware, uploadLimiter, (req, res) => {
+  const key = req.params.chatKey;
+  if (!canAccessChatKey(key, req.user.id)) return res.status(403).json({ error: "Нет доступа к чату" });
+  backgroundUpload.single("background")(req, res, err => {
+    if (err) return res.status(400).json({ error: err.message });
+    if (!req.file) return res.status(400).json({ error: "Файл не получен" });
+    const url = `/uploads/backgrounds/${req.file.filename}`;
+    try {
+      const old = db
+        .prepare("SELECT url FROM chat_backgrounds WHERE user_id = ? AND chat_key = ?")
+        .get(req.user.id, key);
+      db.prepare(
+        `INSERT INTO chat_backgrounds (user_id, chat_key, url, updated_at)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(user_id, chat_key) DO UPDATE SET
+           url = excluded.url,
+           updated_at = excluded.updated_at`
+      ).run(req.user.id, key, url, Date.now());
+      if (old && old.url && old.url !== url) removeUploadByUrl(old.url);
+    } catch (e) {
+      removeUploadByUrl(url);
+      return res.status(500).json({ error: "Не удалось сохранить фон чата" });
+    }
+    emitToUser(req.user.id, "chat_background_changed", { chatKey: key, backgroundUrl: url });
+    res.json({ backgroundUrl: url });
+  });
+});
+
+app.delete("/api/chats/:chatKey/background", authMiddleware, (req, res) => {
+  const key = req.params.chatKey;
+  if (!canAccessChatKey(key, req.user.id)) return res.status(403).json({ error: "Нет доступа к чату" });
+  const old = db
+    .prepare("SELECT url FROM chat_backgrounds WHERE user_id = ? AND chat_key = ?")
+    .get(req.user.id, key);
+  db.prepare("DELETE FROM chat_backgrounds WHERE user_id = ? AND chat_key = ?").run(req.user.id, key);
+  if (old && old.url) removeUploadByUrl(old.url);
+  emitToUser(req.user.id, "chat_background_changed", { chatKey: key, backgroundUrl: null });
+  res.json({ ok: true, backgroundUrl: null });
 });
 
 app.patch("/api/chats/:chatKey/settings", authMiddleware, (req, res) => {
